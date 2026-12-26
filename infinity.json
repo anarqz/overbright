@@ -1,0 +1,132 @@
+{
+  "format": 1,
+  "stage": "released",
+  "channel": "fork",
+  "name": "Need for Speed Underground 2",
+  "short_name": "Underground 2",
+  "rooms": {
+    "join": {
+      "OVERBRIGHT_INFINITY_JOIN": "{room}"
+    },
+    "records": "https://overbright.infinitymp.dev"
+  },
+  "reads_copy": true,
+  "copy_named_in": [
+    "{data}/game-root.txt"
+  ],
+  "tile_seed": "#7",
+  "accent": "#b7e34c",
+  "accepted_repos": [
+    "anarqz/overbright",
+    "InfinityMP/overbright"
+  ],
+  "known_repos": [
+    "j0braun/overbright"
+  ],
+  "protocol": "recomplauncher",
+  "front_end": {
+    "program": [
+      "overbright.exe",
+      "overbright"
+    ]
+  },
+  "proof": [
+    "overbright.exe",
+    "game.exe"
+  ],
+  "version_file": "VERSION",
+  "layouts": [
+    {
+      "proof": [
+        "overbright",
+        "game"
+      ],
+      "done": [
+        "{data}/game-root.txt"
+      ],
+      "version_file": "VERSION"
+    }
+  ],
+  "disk_bytes": 1073741824,
+  "setup_minutes": 1,
+  "update_rebuilds": false,
+  "files": {
+    "windows-x64": {
+      "strip": "*/"
+    },
+    "linux-x64": {
+      "strip": "*/"
+    }
+  },
+  "recomp": {
+    "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+    "format": 1,
+    "name": "Overbright",
+    "repo": "anarqz/overbright",
+    "inputs": [
+      {
+        "id": "game",
+        "label": "Your Need for Speed Underground 2 folder (PC, any release, patched to version 1.2).",
+        "help": "Overbright reads the game's data files from your own install. Nothing is copied.",
+        "formats": [
+          {
+            "type": "folder"
+          }
+        ]
+      }
+    ],
+    "prepare": {
+      "program": [
+        "game.exe",
+        "game"
+      ],
+      "args": [
+        "--set-root",
+        "{input:game}"
+      ],
+      "env": {
+        "NFSU2_DATA_DIR": "{data}"
+      },
+      "label": "Check your game folder",
+      "done": [
+        "{data}/game-root.txt"
+      ],
+      "keeps_copy": false
+    },
+    "start": {
+      "program": [
+        "game.exe",
+        "game"
+      ],
+      "env": {
+        "NFSU2_DATA_DIR": "{data}"
+      }
+    },
+    "saves": [
+      "{data}/NFS Underground 2",
+      "{data}/options.txt"
+    ],
+    "folders": {
+      "logs": [
+        {
+          "path": "{data}/logs"
+        }
+      ]
+    },
+    "actions": [
+      {
+        "id": "logs",
+        "label": "Open Logs Folder",
+        "open": "logs"
+      }
+    ],
+    "system": {
+      "windows": {
+        "version": "10"
+      },
+      "linux": {
+        "glibc": "2.28"
+      }
+    }
+  }
+}

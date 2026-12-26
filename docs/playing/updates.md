@@ -19,6 +19,11 @@ It is off until you allow it, and it only ever changes Overbright's own program 
 When a newer release exists, the main page says "Overbright X.Y.Z is available" with **Release notes**, which opens the
 release page in your browser.
 
+**0.17.0 finds no newer version.** This fork's repository has moved to `github.com/anarqz/overbright`, and 0.17.0 only trusts
+the address it had. Update it in the Infinity Launcher, or download
+[the newest release](https://github.com/anarqz/overbright/releases/latest) by hand, once: from 0.17.1 on it looks in the right
+place.
+
 ## Installing
 
 If you installed Overbright from a package manager, the launcher only tells you that a new version exists; the package

@@ -1135,7 +1135,7 @@ it comes back at the next start. `OVERBRIGHT_NO_UPDATE_CHECK=1` turns the featur
 the scripted window tests set it).
 
 **What is sent.** With the check on, once per start, in the background (the window never waits for it): one HTTPS GET of the
-public list of releases of `j0braun/overbright` on GitHub, `https://api.github.com/repos/j0braun/overbright/releases`, with
+public list of releases of `anarqz/overbright` on GitHub, `https://api.github.com/repos/anarqz/overbright/releases`, with
 the User-Agent `overbright-launcher/<version>` and the Accept header GitHub asks for. No cookies, no account, no identifier,
 no body; the timeout is 10 seconds; what the check found (asking,
 newest version, a newer one, no answer) is a note under the **New versions** row; a failed check's reason is in the launcher

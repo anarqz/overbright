@@ -61,6 +61,12 @@ fn nothing_is_stated_that_overbright_cannot_stand_behind() {
 /// The Infinity Launcher tells this fork's package from upstream's by `repo`: both have the same version names.
 #[test]
 fn the_package_names_the_fork_it_comes_from() {
-    assert_eq!(file()["repo"], "InfinityMP/overbright");
-    assert_eq!(ob_launcher::launcher::update_check::REPO, "InfinityMP/overbright", "updates come from the same place");
+    assert_eq!(file()["repo"], "anarqz/overbright");
+    assert_eq!(ob_launcher::launcher::update_check::REPO, "anarqz/overbright", "updates come from the same place");
+    // What a release tells the Infinity Launcher about the game: the same place, and one it took packages from before.
+    let all = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../infinity.json")).unwrap();
+    let all: serde_json::Value = serde_json::from_str(&all).unwrap();
+    assert_eq!(all["recomp"]["repo"], "anarqz/overbright");
+    assert_eq!(all["accepted_repos"], serde_json::json!(["anarqz/overbright", "InfinityMP/overbright"]));
+    assert_eq!(all["rooms"]["join"]["OVERBRIGHT_INFINITY_JOIN"], "{room}");
 }

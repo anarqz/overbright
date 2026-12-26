@@ -15,11 +15,12 @@ use semver::Version;
 use sha2::{Digest, Sha256};
 
 /// The project's repository (the only place the launcher ever asks).
-pub const REPO: &str = "InfinityMP/overbright";
+pub const REPO: &str = "anarqz/overbright";
 /// The release list: the newest ten (drafts are not listed for the public).
-pub const RELEASES_URL: &str = "https://api.github.com/repos/InfinityMP/overbright/releases?per_page=10";
-/// Every URL the launcher follows starts with one of these (the release's pages and its files).
-const TRUSTED: [&str; 1] = ["https://github.com/InfinityMP/overbright/"];
+pub const RELEASES_URL: &str = "https://api.github.com/repos/anarqz/overbright/releases?per_page=10";
+/// Every URL the launcher follows starts with one of these (the release's pages and its files). The second is where the
+/// repository was up to 0.17.0; a release list that names it is still this project's.
+const TRUSTED: [&str; 2] = ["https://github.com/anarqz/overbright/", "https://github.com/InfinityMP/overbright/"];
 /// The checksum file of a release.
 pub const SUMS_NAME: &str = "SHA256SUMS";
 /// A package-manager install says so with this file beside the program (docs/launcher.md "For packagers").
