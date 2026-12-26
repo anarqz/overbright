@@ -1,6 +1,6 @@
 [package]
 name = "ob-records"
-version = "0.17.1"
+version.workspace = true
 edition.workspace = true
 description = "Overbright's server on the Infinity network: every player's races, laps and lobby visits in one SQLite file, their records and the boards over HTTP, and the meeting server lobbies are found through."
 license.workspace = true

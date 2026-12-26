@@ -34,6 +34,12 @@ ALLOWED = {
     "LGPL-2.1-or-later", "LGPL-3.0", "LGPL-3.0-only", "LGPL-3.0-or-later", "GPL-3.0", "GPL-3.0-only",
     "GPL-3.0-or-later", "GPL-2.0-or-later", "NCSA", "X11", "Zlib-acknowledgement", "libpng-2.0", "IJG",
 }
+# Data, not program text: Mozilla's list of certificate authorities, as the Infinity SDK's HTTPS uses it. Its licence asks for
+# no more than its text to go with it, and that is in the list this script writes.
+DATA = {"webpki-roots": "CDLA-Permissive-2.0"}
+# The Rust crates that come from a repository of their own, at the commit Cargo.toml names: the Infinity SDK, and the
+# client library of the network's list that it uses. Both are MIT; the licence file is at the top of the repository.
+REPOSITORIES = ("git+https://github.com/InfinityMP/infinity-sdk?", "git+https://github.com/InfinityMP/beholder?")
 TEXT_FILE = re.compile(r"^(LICEN[CS]E|COPYING|NOTICE|COPYRIGHT|UNLICENSE)([-_.].*)?$", re.I)
 SKIP_EXT = (".rs", ".toml", ".json", ".py", ".sh", ".yml", ".yaml", ".html")
 
@@ -158,6 +164,17 @@ def licence_files(crate_dir, license_file):
     return files
 
 
+def repository_licence(crate_dir):
+    """The MIT text of the repository a crate is in: LICENSE-MIT where it has two licences, else LICENSE."""
+    for d in crate_dir.parents:
+        for n in ("LICENSE-MIT", "LICENSE"):
+            if (d / n).is_file():
+                return [d / n]
+        if (d / "Cargo.lock").is_file():
+            break
+    return []
+
+
 def html_text(t):
     """A plain-text reading of a simple HTML page (the Rust standard library's COPYRIGHT-library.html)."""
     import html
@@ -205,11 +222,14 @@ def main():
         if not lic:
             problems.append(f"{name}: no licence expression (license-file {p.get('license_file')})")
         else:
-            ok, _ = satisfiable(lic)
+            ok = DATA.get(p["name"]) == lic or satisfiable(lic)[0]
             if not ok:
                 problems.append(f"{name}: licence '{lic}' is not GPL-3.0-or-later compatible")
         changed = changed_copy(p)
-        if changed is None and (p["source"] is None or not p["source"].startswith("registry+")):
+        own_repository = (p["source"] or "").startswith(REPOSITORIES)
+        if own_repository and lic != "MIT":
+            problems.append(f"{name}: '{lic}', where only the MIT parts of its repository may be used")
+        if changed is None and not own_repository and not (p["source"] or "").startswith("registry+"):
             problems.append(f"{name}: not from crates.io ({p['source']})")
         crate_dir = changed or local(p["manifest_path"]).parent
         if not crate_dir.is_dir():
@@ -217,7 +237,8 @@ def main():
             per_crate[cid] = []
             continue
         hs = []
-        for f in licence_files(crate_dir, p.get("license_file")):
+        files = licence_files(crate_dir, p.get("license_file"))
+        for f in files or (repository_licence(crate_dir) if own_repository else []):
             t = f.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n").strip("\n") + "\n"
             h = hashlib.sha256(norm(t).encode()).hexdigest()
             texts.setdefault(h, {"text": t, "users": [], "file": f.name})["users"].append(name)

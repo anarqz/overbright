@@ -4,17 +4,10 @@
 //!
 //! The address a token is for is the lobby's room part as a host name under `.invalid` (a name that never resolves):
 //! the host of one lobby cannot use a joiner's token in another.
-use crate::canonical;
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use infinity::token::Bad;
 use serde_json::Value;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-const PREFIX: &str = "nplnid1";
-/// The longest token there is.
-pub const MAX_LEN: usize = 1024;
-/// How far the host's clock may be from the Identity Provider's.
-const SKEW_SECS: u64 = 60;
 const SUFFIX: &str = ".overbright.invalid";
 
 /// The address of the lobby with this room part (the first block of its code): what its players' tokens are for.
@@ -39,97 +32,50 @@ pub fn code_shaped(code: &str) -> bool {
     b == [4, 4, 3] && code.bytes().all(|c| c == b'-' || c.is_ascii_uppercase() || c.is_ascii_digit())
 }
 
-/// The Identity Provider's public keys, as last fetched.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Keys(Vec<(String, [u8; 32])>);
+/// The Identity Provider's public keys and the Infinity SDK's check with them, shared by the service that fetches them and
+/// the host that checks.
+#[derive(Clone)]
+pub struct Keyring(Arc<Mutex<infinity::token::Keyring>>);
 
-/// The keys, shared by the service that fetches them and the host that checks with them.
-#[derive(Clone, Debug)]
-pub struct Keyring {
-    issuer: String,
-    keys: Arc<Mutex<Keys>>,
-    /// A token named a key not among them: they are fetched again.
-    missed: Arc<std::sync::atomic::AtomicBool>,
+impl std::fmt::Debug for Keyring {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Keyring(..)")
+    }
 }
 
 impl Keyring {
-    /// For tokens of the Identity Provider at `identity`; no keys yet.
+    /// For passes of the Identity Provider at `identity`; no keys yet.
     pub fn new(identity: &str) -> Keyring {
-        Keyring { issuer: canonical(identity), keys: Arc::default(), missed: Arc::default() }
+        Keyring(Arc::new(Mutex::new(infinity::token::Keyring::new(identity))))
     }
 
-    fn lock(&self) -> MutexGuard<'_, Keys> {
-        self.keys.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> MutexGuard<'_, infinity::token::Keyring> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.lock().0.is_empty()
+        self.lock().is_empty()
     }
 
     /// Whether an unknown key was named since the last call.
     pub fn take_missed(&self) -> bool {
-        self.missed.swap(false, std::sync::atomic::Ordering::Relaxed)
+        std::mem::take(&mut self.lock().missed)
     }
 
     /// Takes the answer of `GET /identity/v1/keys`. `Err`: no usable key in it (the old ones stay).
     pub fn fill(&self, answer: &Value) -> Result<(), String> {
-        let keys: Vec<(String, [u8; 32])> = answer["keys"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|k| {
-                let key = B64.decode(k["publicKey"].as_str()?.trim()).ok()?.try_into().ok()?;
-                Some((k["kid"].as_str()?.to_string(), key))
-            })
-            .take(16)
-            .collect();
-        if keys.is_empty() {
-            return Err("the Identity Provider named no key".into());
-        }
-        *self.lock() = Keys(keys);
-        Ok(())
+        if self.lock().fill(answer) { Ok(()) } else { Err("the Identity Provider named no key".into()) }
     }
 
-    /// The gamertag `token` was signed for, when it is for `audience` and good at `now` (Unix seconds). `Err`: why not,
-    /// in words for the joiner. Never waits on the network.
+    /// The gamertag `token` was signed for, when it is for `audience`, for this game or for none named, and good at `now`
+    /// (Unix seconds). `Err`: why not, in words for the joiner. Never waits on the network.
     pub fn check(&self, token: &str, audience: &str, now: u64) -> Result<String, &'static str> {
-        const BAD: &str = "that Infinity sign-in is not valid";
-        if token.len() > MAX_LEN {
-            return Err(BAD);
-        }
-        let mut parts = token.split('.');
-        let (Some(PREFIX), Some(payload), Some(sig), None) = (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            return Err(BAD);
-        };
-        let claims: Value = B64.decode(payload).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or(BAD)?;
-        let text = |k: &str| claims[k].as_str().unwrap_or_default();
-        if claims["v"].as_u64() != Some(1) {
-            return Err(BAD);
-        }
-        let key = self.lock().0.iter().find(|(kid, _)| kid == text("kid")).map(|(_, k)| *k);
-        let Some(key) = key else {
-            self.missed.store(true, std::sync::atomic::Ordering::Relaxed);
-            return Err("the host cannot check Infinity sign-ins right now: try again in a moment");
-        };
-        let sig = B64.decode(sig).map_err(|_| BAD)?;
-        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
-            .verify(format!("{PREFIX}.{payload}").as_bytes(), &sig)
-            .map_err(|_| BAD)?;
-        if canonical(text("iss")) != self.issuer {
-            return Err("that account is from another Identity Provider");
-        }
-        if text("aud") != audience {
-            return Err("that Infinity sign-in is for another lobby");
-        }
-        let (Some(iat), Some(exp)) = (claims["iat"].as_u64(), claims["exp"].as_u64()) else { return Err(BAD) };
-        if now > exp.saturating_add(SKEW_SECS) || iat > now.saturating_add(SKEW_SECS) {
-            return Err("that Infinity sign-in has run out: join again (and check both computers' clocks)");
-        }
-        match text("name") {
-            "" => Err(BAD),
-            n => Ok(n.to_string()),
-        }
+        self.lock().check(token, audience, crate::GAME, now).map(|p| p.name).map_err(|bad| match bad {
+            Bad::Invalid => "that Infinity sign-in is not valid",
+            Bad::UnknownKey => "the host cannot check Infinity sign-ins right now: try again in a moment",
+            Bad::OtherPlace => "that Infinity sign-in is for another lobby",
+            Bad::Expired => "that Infinity sign-in has run out: join again (and check both computers' clocks)",
+        })
     }
 }
 
@@ -137,7 +83,11 @@ impl Keyring {
 #[doc(hidden)]
 pub mod test_issuer {
     use super::*;
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
     use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    const PREFIX: &str = "nplnid1";
 
     pub struct Issuer {
         pub iss: String,
@@ -172,7 +122,10 @@ pub mod test_issuer {
 #[cfg(test)]
 mod tests {
     use super::{test_issuer::Issuer, *};
-    use crate::{IDENTITY, IDENTITY_ALIAS};
+    use crate::IDENTITY;
+
+    /// Its first name: passes may still name it.
+    const FIRST: &str = "https://id.anarqz.dev";
 
     #[test]
     fn a_token_is_good_for_its_lobby_while_fresh() {
@@ -188,12 +141,12 @@ mod tests {
         assert!(ring.check(&t, &aud, 1661).is_err() && ring.check(&t, &aud, 939).is_err());
         assert!(ring.check(&t, &audience("AAAA"), 1000).is_err(), "another lobby");
         // The official Identity Provider's two names are one; any other is not.
-        assert_eq!(
-            ring.check(&Issuer::new(IDENTITY_ALIAS, 1).sign("Ann", &aud, 1000), &aud, 1000).as_deref(),
-            Ok("Ann")
-        );
+        assert_eq!(ring.check(&Issuer::new(FIRST, 1).sign("Ann", &aud, 1000), &aud, 1000).as_deref(), Ok("Ann"));
         assert!(ring.check(&Issuer::new("https://evil.example", 1).sign("Ann", &aud, 1000), &aud, 1000).is_err());
         assert!(ring.check(&Issuer::new(IDENTITY, 2).sign("Ann", &aud, 1000), &aud, 1000).is_err(), "another key");
+        // A pass may name the game it is for: this one, or it is no good here.
+        assert_eq!(ring.check(&i.sign_for("Ann", &aud, Some(crate::GAME), 1000), &aud, 1000).as_deref(), Ok("Ann"));
+        assert!(ring.check(&i.sign_for("Ann", &aud, Some("mkwmp"), 1000), &aud, 1000).is_err(), "another game");
         // Any changed byte ends it.
         let mut bytes = t.clone().into_bytes();
         bytes[20] ^= 1;

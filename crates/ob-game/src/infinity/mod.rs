@@ -89,6 +89,8 @@ pub struct Infinity {
     /// The lobby the Launcher started the game for.
     pub join: Option<join::Join>,
     pub lobby: Option<InLobby>,
+    /// The gamertag this game is in the lobby under.
+    lobby_as: Option<String>,
     /// The online race this player ended, until the room's results come; and the stay in the lobby (`records`).
     race: Option<ob_infinity::records::Race>,
     stay: Option<records::Stay>,
@@ -112,6 +114,7 @@ impl Infinity {
             starting: None,
             join: None,
             lobby: None,
+            lobby_as: None,
             race: None,
             stay: None,
             told: None,

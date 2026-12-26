@@ -79,10 +79,13 @@ GPL-3-compatible. Their licence texts are in THIRD-PARTY-LICENSES.txt of a relea
 ## HTTP, SQLite and signatures (Infinity)
 
 Used as Rust crates, unmodified; their licence texts, with those of every other crate, are in THIRD-PARTY-LICENSES.txt of
-a release. By `crates/ob-infinity` (in the game): ureq 3.5.0 (https://github.com/algesten/ureq, MIT OR Apache-2.0), ring
-0.17.14 (https://github.com/briansmith/ring, Apache-2.0 AND ISC) and base64 0.23.1 (https://github.com/marshallpierce/rust-base64,
-MIT OR Apache-2.0). By the server `crates/ob-records` (not in the game): the Infinity SDK's `infinity` 0.1.0
-(https://github.com/InfinityMP/infinity-sdk, MIT), axum 0.8.9 (https://github.com/tokio-rs/axum, MIT) and
+a release. By `crates/ob-infinity` (in the game) and the server `crates/ob-records` (not in the game): the Infinity SDK's
+`infinity` 0.1.0 (https://github.com/InfinityMP/infinity-sdk, MIT) and, through it, `beholder-client` and `beholder-proto`
+(https://github.com/InfinityMP/beholder, MIT), ed25519-dalek 2 and x25519-dalek 2 (https://github.com/dalek-cryptography,
+BSD-3-Clause), ureq 2 (https://github.com/algesten/ureq, MIT OR Apache-2.0) and webpki-roots with Mozilla's list of
+certificate authorities (https://github.com/rustls/webpki-roots, CDLA-Permissive-2.0). By `crates/ob-infinity`: ring 0.17.14
+(https://github.com/briansmith/ring, Apache-2.0 AND ISC) and base64 0.23.1 (https://github.com/marshallpierce/rust-base64, MIT OR
+Apache-2.0). By `crates/ob-records`: axum 0.8.9 (https://github.com/tokio-rs/axum, MIT) and
 rusqlite 0.37.0 (https://github.com/rusqlite/rusqlite, MIT) with SQLite (public domain).
 
 ## Symphonia (WAV, MP3, Ogg Vorbis and FLAC decoding)

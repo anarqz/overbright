@@ -4,9 +4,13 @@
 const LAUNCHER: &str = "INFINITY_LAUNCHER";
 /// `1`: on without the Launcher (development); `0`: off.
 const SWITCH: &str = "OVERBRIGHT_INFINITY";
+/// The network's addresses, when the Launcher is on another one than Infinity's.
 const IDENTITY: &str = "INFINITY_IDENTITY";
-const BEHOLDER: &str = "OVERBRIGHT_BEHOLDER";
-const RECORDS: &str = "OVERBRIGHT_RECORDS";
+const BEHOLDER: &str = "INFINITY_BEHOLDER";
+const RECORDS: &str = "INFINITY_RECORDS";
+/// This game's own names for two of them (development); the Launcher's win.
+const OWN_BEHOLDER: &str = "OVERBRIGHT_BEHOLDER";
+const OWN_RECORDS: &str = "OVERBRIGHT_RECORDS";
 /// The room code of the public lobby to go to at the start (`join`).
 const JOIN: &str = "OVERBRIGHT_INFINITY_JOIN";
 
@@ -37,8 +41,8 @@ pub struct Config {
     pub meeting: Option<String>,
     /// The meeting server's relay may be used (`OVERBRIGHT_ONLINE_RELAY`).
     pub relay: bool,
-    /// The records server's address (`OVERBRIGHT_RECORDS`, `off` for none), else Infinity's. Without it nothing about
-    /// the player's races leaves this computer.
+    /// The records server's address (`INFINITY_RECORDS`, else `OVERBRIGHT_RECORDS`; the second as `off`: none), else
+    /// Infinity's. Without it nothing about the player's races leaves this computer.
     pub records: Option<String>,
     /// Where a hosted lobby's key and code are kept, and the records the server has not taken yet.
     pub home: std::path::PathBuf,
@@ -62,17 +66,21 @@ impl Config {
         }
         let identity = get(IDENTITY).unwrap_or_else(|| ob_infinity::IDENTITY.into());
         // Infinity's own servers go with Infinity's accounts: another network (a test's) names its own or has none.
-        let ours = ob_infinity::canonical(&identity) == ob_infinity::IDENTITY;
+        let ours = ob_infinity::canonical(&identity) == ob_infinity::canonical(ob_infinity::IDENTITY);
         let server = |var: &str, default: &str| match get(var) {
             Some(v) if v == "off" || v == "0" => None,
             Some(v) => Some(v),
             None => ours.then(|| default.to_string()),
         };
         Some(Config {
-            beholder: get(BEHOLDER).unwrap_or_else(|| ob_infinity::BEHOLDER.into()),
+            beholder: get(BEHOLDER).or_else(|| get(OWN_BEHOLDER)).unwrap_or_else(|| ob_infinity::BEHOLDER.into()),
             meeting: server(ob_online::net::env::RENDEZVOUS, ob_infinity::MEETING),
             relay: !matches!(get(ob_online::net::env::RELAY).as_deref(), Some("off" | "0")),
-            records: server(RECORDS, ob_infinity::RECORDS),
+            records: match get(OWN_RECORDS) {
+                // Whoever wants nothing recorded: the Launcher's address does not change that.
+                Some(v) if v == "off" || v == "0" => None,
+                own => get(RECORDS).or(own).or_else(|| ours.then(|| ob_infinity::RECORDS.into())),
+            },
             home: ob_core::platform::dirs::app().join("infinity"),
             identity,
         })
@@ -109,8 +117,26 @@ mod tests {
             (Some(ob_infinity::MEETING), Some(ob_infinity::RECORDS))
         );
         assert!(c.relay);
-        let c = with(&[(LAUNCHER, "1"), (RECORDS, "off"), (ob_online::net::env::RENDEZVOUS, "off")]).unwrap();
+        let c = with(&[
+            (LAUNCHER, "1"),
+            (OWN_RECORDS, "off"),
+            (RECORDS, "https://records.example"),
+            (ob_online::net::env::RENDEZVOUS, "off"),
+        ])
+        .unwrap();
         assert!(c.meeting.is_none() && c.records.is_none());
+        // The Launcher's network is one: its addresses win over the game's own names for them.
+        let own = [(OWN_BEHOLDER, "https://b.example"), (OWN_RECORDS, "https://r.example")];
+        let c = with(&[&[(LAUNCHER, "1")][..], &own].concat()).unwrap();
+        assert_eq!((c.beholder.as_str(), c.records.as_deref()), ("https://b.example", Some("https://r.example")));
+        let theirs = [(BEHOLDER, "https://list.example"), (RECORDS, "https://records.example")];
+        let c = with(&[&[(LAUNCHER, "1")][..], &own, &theirs].concat()).unwrap();
+        assert_eq!(
+            (c.beholder.as_str(), c.records.as_deref()),
+            ("https://list.example", Some("https://records.example"))
+        );
+        let c = with(&[&[(LAUNCHER, "1"), (IDENTITY, "https://id.example")][..], &theirs].concat()).unwrap();
+        assert_eq!(c.records.as_deref(), Some("https://records.example"), "another network with its own");
         let c = with(&[
             (SWITCH, "1"),
             (IDENTITY, "http://127.0.0.1:7999"),

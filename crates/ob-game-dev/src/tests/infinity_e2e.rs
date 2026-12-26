@@ -3,9 +3,9 @@
 //! list and joins; a stranger without the sign-in is turned away; the lobby outlives its maker.
 use super::*;
 use crate::infinity::{Infinity, Page, Row, config::Config};
-use ob_online::net::{Link, Net, OnlineConfig, Role};
 use ob_infinity::service::{self, Service, Status};
 use ob_infinity::token::test_issuer::Issuer;
+use ob_online::net::{Link, Net, OnlineConfig, Role};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
@@ -317,6 +317,22 @@ fn a_public_lobby_from_the_menus_to_the_hand_over() {
     choose(&mut ann, joinable);
     pump(&mut [&mut ann, &mut bob], "Ann back", |g| in_room(g[0]) && players(g[1]) == 2);
 
+    // Somebody else signs in where Ann was: the game is not in the lobby under Ann's name any more, says why, and goes
+    // back in under the new one.
+    ann.infinity.as_ref().unwrap().service.as_ref().unwrap().sign_in_as("Cid", "123456").unwrap();
+    pump(&mut [&mut ann, &mut bob], "Ann's stay over", |g| {
+        players(g[1]) == 1 && g[0].infinity.as_ref().unwrap().lobby.is_none()
+    });
+    assert!(shown(&ann).contains("signed in to Infinity as Cid"), "{}", shown(&ann));
+    ann.act(Action::Online, MenuKind::Main).unwrap();
+    pump(&mut [&mut ann, &mut bob], "Cid online", |g| find(g[0], |r| *r == Row::Go(Page::Lobbies)).is_some());
+    choose(&mut ann, |r| *r == Row::Go(Page::Lobbies));
+    pump(&mut [&mut ann, &mut bob], "the list for Cid", |g| find(g[0], joinable).is_some());
+    choose(&mut ann, joinable);
+    pump(&mut [&mut ann, &mut bob], "Cid in", |g| in_room(g[0]) && players(g[1]) == 2);
+    let names: Vec<String> = bob.online_play.net.as_ref().unwrap().others().into_iter().map(|o| o.1).collect();
+    assert_eq!(names, ["Cid"]);
+
     // The games end: nothing stays listed.
     ann.infinity_end();
     bob.infinity_end();
@@ -513,9 +529,8 @@ fn a_lobby_is_a_game_room_with_chat_and_races() {
 
     // They talk.
     pump(&mut [&mut ann, &mut bob], "chat", |g| g.iter().all(|g| g.lan_room_chat_on()));
-    let heard = |g: &Game, who: &str, text: &str| {
-        g.online_play.chat.chat.lines.iter().any(|l| l.who == who && l.text == text)
-    };
+    let heard =
+        |g: &Game, who: &str, text: &str| g.online_play.chat.chat.lines.iter().any(|l| l.who == who && l.text == text);
     let mut said = Instant::now() - Duration::from_secs(9);
     pump(&mut [&mut ann, &mut bob], "both lines", |g| {
         let missing = [(0, 1, "Ann", "hi Bob"), (1, 0, "Bob", "hi Ann")].map(|(a, b, n, t)| (a, t, heard(g[b], n, t)));
@@ -736,4 +751,61 @@ fn a_lobby_on_the_services_themselves() {
         let _ =
             std::fs::remove_dir_all(home_of(name));
     }
+}
+
+/// One whole game beside another program's, on the services' own programs: the test binary of another release runs
+/// [`a_lobby_on_the_services_themselves`] meanwhile. `OB_LIVE_SIDE=guest` goes into the lobby its GameAnn lists;
+/// `OB_LIVE_SIDE=host` lists one as `OB_LIVE_VERSION` (that release's own, as its list takes no other), for its GameBob.
+#[test]
+#[ignore = "needs what a_lobby_on_the_services_themselves needs, and OB_LIVE_SIDE"]
+fn a_lobby_with_another_release() {
+    use ob_infinity::http::{Http, Method, is_local};
+    let _ = env_logger::builder().is_test(true).try_init();
+    let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
+    let [identity, beholder, records] = ["OB_LIVE_IDENTITY", "OB_LIVE_BEHOLDER", "OB_LIVE_RECORDS"].map(var);
+    assert!([&identity, &beholder, &records].iter().all(|u| is_local(u)), "local services only");
+    let hosts = var("OB_LIVE_SIDE") == "host";
+    // Of two lobbies with as many players Beholder lists the first by name first: the host's goes before GameAnn's.
+    let name = if hosts { "EarlyHost" } else { "NewGuest" };
+    let (url, body) = (format!("{identity}/identity/v1/profiles"), json!({ "name": name }).to_string());
+    let r = Http::default().send(Method::Post, &url, &[], Some(body.as_bytes()), Duration::from_secs(5)).unwrap();
+    assert!(r.ok(), "{}", r.body);
+    let pin = r.body["pin"].as_str().unwrap();
+    let mut game = game_on(name, pin, [&identity, &beholder], var("OB_LIVE_MEETING").parse().unwrap(), Some(&records));
+    if hosts {
+        let ask = service::Config {
+            identity,
+            beholder,
+            version: var("OB_LIVE_VERSION"),
+            records: Some(records),
+            records_file: None,
+        };
+        game.infinity.as_mut().unwrap().service = Some(Service::start_as(&ask, name, pin).unwrap());
+    }
+    let others = |g: &Game| -> Vec<String> {
+        g.online_play.net.as_ref().map_or_else(Vec::new, |n| n.others().into_iter().map(|o| o.1).collect())
+    };
+    let in_room = |g: &Game| matches!(g.mode, Mode::Menu(Menu::LanRoom(_)));
+    game.act(Action::Online, MenuKind::Main).unwrap();
+    pump(&mut [&mut game], "signed in", |g| find(g[0], |r| *r == Row::Create { public: true }).is_some());
+    if hosts {
+        choose(&mut game, |r| *r == Row::Create { public: true });
+        pump(&mut [&mut game], "the lobby", |g| in_room(g[0]));
+        pump(&mut [&mut game], "the other release's player", |g| others(g[0]) == ["GameBob"]);
+    } else {
+        let joinable = |r: &Row| matches!(r, Row::Join { public: true, .. });
+        while find(&game, joinable).is_none() {
+            let again = find(&game, |r| *r == Row::Go(Page::Lobbies)).is_some();
+            choose(&mut game, |r| *r == if again { Row::Go(Page::Lobbies) } else { Row::Refresh });
+            pump(&mut [&mut game], "the list", |g| find(g[0], |r| *r == Row::Refresh || joinable(r)).is_some());
+        }
+        choose(&mut game, joinable);
+        pump(&mut [&mut game], "in", |g| in_room(g[0]) && others(g[0]).contains(&"GameAnn".to_string()));
+    }
+    let end = Instant::now() + Duration::from_secs(2);
+    pump(&mut [&mut game], "a moment", |_| Instant::now() > end);
+    println!("together: {name} and {:?}", others(&game));
+    assert_eq!(game.online_play.net.as_ref().map(|n| n.link.clone()), Some(Link::Online));
+    game.infinity_end();
+    let _ = std::fs::remove_dir_all(home_of(name));
 }

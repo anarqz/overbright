@@ -33,7 +33,7 @@ fn verdict(n: &Snapshot, code: &str, since: u64, version: &str) -> Option<Result
     }
     match n.lobbies.iter().find(|l| l.code == code) {
         None => no("That lobby is not open any more."),
-        Some(l) if l.version != version => {
+        Some(l) if !ob_infinity::plays_with(&l.version, version) => {
             no(&format!("That lobby plays version {}, and this game is {version}.", l.version))
         }
         Some(l) if l.players >= l.capacity => no("That lobby is full."),
@@ -108,6 +108,8 @@ mod tests {
             let Some(Err((page, why))) = says(n, 3) else { panic!("let in: {word}") };
             assert!(page == on && why.contains(word), "{why}");
         };
+        n.lobbies = vec![lobby("0.17.0", 2)];
+        assert_eq!(says(&n, 3), Some(Ok(())), "an older release that plays the same");
         n.lobbies = vec![lobby("2", 2)];
         refused(&n, "version 2", Page::Lobbies);
         n.lobbies = vec![lobby("1", 6)];

@@ -7,7 +7,7 @@ upstream's changes into it, or runs its server.
 
 | Part | What it holds |
 |---|---|
-| `crates/ob-infinity` | The services' client, without the game: the account store the Launcher writes, tokens, Identity Provider, Beholder, the queue of records. `service.rs` runs it on its own threads; the game reads a `Snapshot`. |
+| `crates/ob-infinity` | The services' client, without the game: Beholder's list, friends and invitations, the queue of records. The Launcher's account, the sign-in, the passes and their check are the [Infinity SDK](https://github.com/InfinityMP/infinity-sdk)'s (the crate `infinity`, at the commit `Cargo.toml` names). `service.rs` runs it on its own threads; the game reads a `Snapshot`. |
 | `crates/ob-game/src/infinity/` | The game's side: `config.rs` (environment), `start.rs` (making and joining lobbies, who is let in), `flow.rs` (menus), `room.rs` (the lobby's Game Room: upstream's `menus::lan_room`, led back to our menu), `join.rs` (a lobby chosen in the Launcher), `records.rs` (what is told of a race). |
 | `crates/ob-menus/.../screens/server_list.rs` | The list, in the original's LAN screen. |
 | `crates/ob-records` | The server: records, and optionally the meeting server and relay. |
@@ -27,10 +27,11 @@ The protocol's version is upstream's. The hello's build string may be longer tha
 | `INFINITY_LAUNCHER=1` | Set by the Launcher: Infinity is on. |
 | `OVERBRIGHT_INFINITY` | `1` turns it on without the Launcher (development), `0` off. |
 | `INFINITY_IDENTITY` | The Identity Provider, if not Infinity's. |
-| `OVERBRIGHT_BEHOLDER` | Beholder, if not Infinity's. |
+| `INFINITY_BEHOLDER` | Beholder, if not Infinity's. Without it, `OVERBRIGHT_BEHOLDER`. |
 | `OVERBRIGHT_ONLINE_RENDEZVOUS` | The meeting server, `HOST:PORT`, if not Infinity's (`overbright.infinitymp.dev:27021`). `off`: none, so lobbies cannot be made or joined. |
 | `OVERBRIGHT_ONLINE_RELAY` | `off`: never use the meeting server's relay. |
-| `OVERBRIGHT_RECORDS` | The records server's URL, if not Infinity's (`https://overbright.infinitymp.dev`). `off`: none, so nothing about races leaves the computer. |
+| `INFINITY_RECORDS` | The records server's URL, if not Infinity's (`https://overbright.infinitymp.dev`). Without it, `OVERBRIGHT_RECORDS`. |
+| `OVERBRIGHT_RECORDS=off` | No records server, whatever the Launcher says, so nothing about races leaves the computer. |
 | `OVERBRIGHT_INFINITY_JOIN` | The room code of a public lobby (`meta.code` of its listing) to go to once the main menu is up. The game looks it up in the public list first, and says so if it is gone, full or of another version. |
 
 With another Identity Provider the meeting server and the records server have no default: Infinity's servers go with Infinity's accounts.
@@ -49,8 +50,15 @@ game.
 2. It announces the lobby on Beholder under the game `overbright`, with the code in `meta.code` and whether a race is
    on in `meta.racing`. A friends lobby is not announced.
 3. A player who joins asks the Identity Provider for a token addressed to `https://<room part>.overbright.invalid` and
-   sends it with the hello. A token for one lobby is worth nothing in another.
-4. The host's `Gate` checks the signature, the address, the expiry and that the name in the token is the name in the hello.
+   sends it with the hello. A token for one lobby is worth nothing in another. It names the game, with the App ID
+   (`ob_infinity::APP`, which is no secret), so that it is worth nothing in another game either. When the Identity Provider
+   answers `SERVER_NOT_REGISTERED`, because it does not know those addresses as this game's, the token is asked for
+   without the game, as every release up to 0.17.0 does.
+4. The host's `Gate` checks the signature, the address, the game if one is named, the expiry and that the name in the token
+   is the name in the hello.
+
+Who is signed in can change in the Launcher while the game runs. In a lobby, somebody else's sign-in ends the stay, with the
+reason; signing out only says so.
 
 A code leads whoever holds it to the room, and the list is public. What keeps a stranger from using somebody's name is
 step 4, not the code.
@@ -163,7 +171,8 @@ own programs instead: sign-in, friends, a listed lobby, an invitation, a token, 
 new registry file) and `ob-records`, give their addresses in `OB_LIVE_BEHOLDER`, `OB_LIVE_IDENTITY` and `OB_LIVE_RECORDS`, and
 run `cargo test --release -p ob-infinity --test live -- --ignored`. With `ob-records --meeting` and its address in
 `OB_LIVE_MEETING`, two whole games do the same from their menus: the game's test `a_lobby_on_the_services_themselves`,
-run with `--ignored`. Both make up gamertags, so they refuse any address that is not local.
+run with `--ignored`. `a_lobby_with_another_release` puts one game beside the test binary of another release that runs it. All
+make up gamertags, so they refuse any address that is not local.
 
 What the live services need before players can use this is in [deploy/infinity](../../deploy/infinity/README.md).
 
@@ -175,8 +184,13 @@ on somebody's computer: a version tag (`v0.12.0`) builds the Linux and Windows a
 `SHA256SUMS`, in a draft release that a person looks at and publishes. Started by hand (`workflow_dispatch`) it builds and
 checks the same and publishes nothing. It has no game files, so the checks that need them are skipped.
 
-The Launcher reads the installed release from `VERSION` in the package and offers Join only for lobbies of that version.
-Lobbies are for one release: every release has a new version, and every player needs the new one to play together.
+`infinity.json`, at the top of the repository, goes out with every release: the Launcher reads from it how to install and start
+the game. The Linux archive goes out twice, as a ZIP for the Launcher and as the tar.gz Overbright's own launcher updates
+itself with.
+
+The Launcher reads the installed release from `VERSION` in the package and offers Join only for lobbies of that version. In
+the game's own list, a lobby of an older release that plays the same can be joined too: `PLAYS_AS` in
+`crates/ob-infinity/src/lib.rs` names them. Empty it when a release changes the protocol or the play.
 
 The version tags are this fork's own. Upstream has tags of the same names on other commits, so fetch upstream with
 `--no-tags`, and never move a published tag.

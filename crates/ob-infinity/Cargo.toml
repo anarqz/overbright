@@ -12,12 +12,8 @@ publish = false
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-# HTTPS as the launcher's update check does it (rustls with ring, the operating system's certificates).
-ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-# Ed25519: the lobby announcement's signature and the identity tokens' check. Already in the tree through rustls.
+# The account of the Infinity Launcher, the sign-in, the passes and their check, HTTPS (MIT).
+infinity.workspace = true
+# Ed25519: the lobby announcement's signature. Already in the tree through rustls.
 ring = "0.17"
 base64 = "0.23"
-
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true

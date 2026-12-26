@@ -3,11 +3,11 @@
 use super::config::Config;
 use super::start::{self, Local};
 use super::{InLobby, Infinity, Page, Row};
-use ob_online::net::Link;
 use crate::*;
 use ob_infinity::beholder::Hosted;
 use ob_infinity::service::{self, Playing, Service, Snapshot, Status};
 use ob_infinity::token::{audience, server_of};
+use ob_online::net::Link;
 use std::time::{Duration, Instant};
 
 /// How often the lobby's state is looked at for the list and the friends.
@@ -128,7 +128,7 @@ fn record_rows(n: &Snapshot) -> Vec<(String, Row)> {
 fn lobby_rows(n: &Snapshot, version: &str) -> Vec<(String, Row)> {
     let mut v = Vec::new();
     for l in &n.lobbies {
-        let other = l.version != version;
+        let other = !ob_infinity::plays_with(&l.version, version);
         let said = if other {
             format!(" (version {})", l.version)
         } else if l.racing {
@@ -181,6 +181,24 @@ fn friend_rows(n: &Snapshot, lobby: Option<&LobbyView>) -> Vec<(String, Row)> {
 fn cells(rows: &[(String, Row)]) -> Vec<[String; 2]> {
     let two = |t: &String| t.split_once('\t').map_or_else(|| [t.clone(), String::new()], |(a, b)| [a.into(), b.into()]);
     rows.iter().map(|r| two(&r.0)).collect()
+}
+
+/// What the Launcher did to the sign-in while this game is in a lobby.
+#[derive(Debug, PartialEq, Eq)]
+enum Change {
+    /// Somebody else is signed in, or the same player under a new gamertag.
+    Other(String),
+    Out,
+}
+
+/// `lobby_as`: the gamertag this game is in a lobby under.
+fn account_change(was: &Snapshot, now: &Snapshot, lobby_as: Option<&str>) -> Option<Change> {
+    let lobby_as = lobby_as?;
+    match &now.name {
+        Some(n) if was.name != now.name && n != lobby_as => Some(Change::Other(n.clone())),
+        None if now.status == Status::SignedOut && was.status != Status::SignedOut => Some(Change::Out),
+        _ => None,
+    }
 }
 
 /// Where the entry chosen among `old` is among `new`: by its deed, else by its place.
@@ -427,6 +445,7 @@ impl Game {
         if let Some(i) = self.infinity.as_mut() {
             i.starting = None;
             i.lobby = None;
+            i.lobby_as = None;
             i.told = None;
             i.staged = None;
             if let Some(s) = &i.service {
@@ -465,7 +484,19 @@ impl Game {
         let revision = s.revision();
         if revision != i.revision {
             i.revision = revision;
-            i.seen = s.snapshot();
+            let was = std::mem::replace(&mut i.seen, s.snapshot());
+            match account_change(&was, &i.seen, i.lobby_as.as_deref()) {
+                Some(Change::Other(name)) => {
+                    // What the player before did here is not this one's.
+                    (i.stay, i.race) = (None, None);
+                    let why = format!("You are signed in to Infinity as {name} now, so you left the lobby.");
+                    return self.infinity_closed(&why);
+                }
+                Some(Change::Out) => {
+                    self.online_play.note("You are signed out of Infinity. The lobby goes on until you leave it.")
+                }
+                None => {}
+            }
             if i.asked_list.is_some_and(|at| i.seen.lobbies_at > at) {
                 i.asked_list = None;
             }
@@ -501,8 +532,9 @@ impl Game {
             let public = s.public;
             i.starting = None;
             match done {
-                Ok((net, rx)) => {
+                Ok((net, rx, name)) => {
                     i.lobby = Some(InLobby { public, joining: true });
+                    i.lobby_as = Some(name);
                     self.online_net_take(net, rx);
                 }
                 Err(why) => self.infinity_refused(&why),
@@ -649,13 +681,33 @@ mod tests {
         );
         let l = LobbyView { players: 2, capacity: 8, code: Some(CODE.into()), public: true, room: true };
         let d = deeds(Page::Home, &n, Some(&l));
-        assert!(d[..2] == [Row::Room, Row::Drive] && d.last() == Some(&Row::Leave) && !d.contains(&Row::Create { public: true }));
+        assert!(
+            d[..2] == [Row::Room, Row::Drive]
+                && d.last() == Some(&Row::Leave)
+                && !d.contains(&Row::Create { public: true })
+        );
         // Signed out there is nothing to do but to leave a lobby.
         let out = Snapshot { status: Status::SignedOut, ..Snapshot::default() };
         assert_eq!(deeds(Page::Home, &out, None), [Row::Nothing]);
         assert_eq!(deeds(Page::Home, &out, Some(&l)), [Row::Room, Row::Drive, Row::Nothing, Row::Leave]);
         let career = LobbyView { room: false, ..l };
         assert_eq!(deeds(Page::Home, &out, Some(&career)), [Row::Drive, Row::Nothing, Row::Leave]);
+    }
+
+    #[test]
+    fn another_sign_in_is_noticed_in_a_lobby() {
+        let is =
+            |name: Option<&str>, status: Status| Snapshot { name: name.map(Into::into), status, ..Snapshot::default() };
+        let (ann, bob) = (is(Some("Ann"), Status::Online), is(Some("Bob"), Status::Online));
+        let out = is(None, Status::SignedOut);
+        let away = is(Some("Ann"), Status::Problem("No answer.".into()));
+        let change = |was, now| account_change(was, now, Some("Ann"));
+        assert_eq!(change(&ann, &bob), Some(Change::Other("Bob".into())));
+        assert_eq!((change(&ann, &out), change(&out, &out)), (Some(Change::Out), None), "said once");
+        assert_eq!(change(&out, &bob), Some(Change::Other("Bob".into())));
+        assert_eq!((change(&out, &ann), change(&ann, &away), change(&away, &ann)), (None, None, None));
+        assert_eq!(change(&bob, &ann), None, "in as Ann before the menus heard of it");
+        assert_eq!(account_change(&ann, &bob, None), None, "in no lobby");
     }
 
     #[test]

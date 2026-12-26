@@ -322,8 +322,9 @@ mod sender {
             let token = match &self.token {
                 Some((who, t, at)) if *who == me.name && at.elapsed() < TOKEN_LASTS => t.clone(),
                 _ => match session.token_for(&self.url) {
-                    Ok((t, who)) if who == me.name => {
-                        self.token = Some((who, t.clone(), Instant::now()));
+                    // Nobody else signed in meanwhile.
+                    Ok(t) if session.signed().is_ok_and(|now| now == me) => {
+                        self.token = Some((me.name, t.clone(), Instant::now()));
                         t
                     }
                     _ => return self.later(),
@@ -405,10 +406,7 @@ pub fn test_race(key: Option<&str>, who: &str, order: &[(&str, Ended)]) -> Event
 mod tests {
     use super::*;
     use crate::http::Http;
-    use crate::identity::{
-        Session,
-        tests::{ann, serve},
-    };
+    use crate::identity::tests::{ann, serve};
     use serde_json::{Value, json};
     use std::sync::{
         Arc,
@@ -456,7 +454,7 @@ mod tests {
         }));
         let file = std::env::temp_dir().join(format!("ob-records-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&file);
-        let session = Session::with_reader(Http::default(), &url, Box::new(ann));
+        let session = ann(&url);
         let make = || Sender::new(Http::default(), &url, "1", Some(file.clone()));
         let posts = || seen.lock().unwrap().iter().filter(|s| s.line == "POST /v1/events").cloned().collect::<Vec<_>>();
         let mut s = make();

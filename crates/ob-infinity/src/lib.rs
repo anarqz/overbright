@@ -1,7 +1,7 @@
 //! Overbright on the Infinity network (docs/playing/infinity.md, docs/developing/infinity.md).
 //!
 //! The game is started by the Infinity Launcher, which signs the player in and keeps the account in one protected file
-//! every Infinity game of this device reads ([`account`]). With that account this crate
+//! every Infinity game of this device reads. With that account this crate
 //!
 //! - signs in at the Identity Provider for friends, invitations and identity tokens ([`identity`]);
 //! - lists this game's public lobbies and announces the one this game hosts ([`beholder`]);
@@ -10,7 +10,8 @@
 //!
 //! [`service::Service`] runs all of it on threads of its own: the game reads a [`service::Snapshot`] and sends commands,
 //! and never waits on a socket.
-pub mod account;
+//!
+//! The account, the sign-in, the passes and their check are the Infinity SDK's (the crate `infinity`).
 pub mod beholder;
 pub mod http;
 pub mod identity;
@@ -21,23 +22,23 @@ pub mod token;
 /// This game's id on the network (Beholder's list, the friends' "playing", the invitations).
 pub const GAME: &str = "overbright";
 
-/// The Infinity Identity Provider.
-pub const IDENTITY: &str = "https://id.anarqz.dev";
-/// Its other public address: the same accounts and the same keys.
-pub const IDENTITY_ALIAS: &str = "https://id.infinitymp.dev";
-/// The Infinity directory of public games.
-pub const BEHOLDER: &str = "https://beholder.anarqz.dev";
+/// The game's App ID, which the network knows it by. It is no secret.
+pub const APP: &str = "app_overbright_a44d2feab7cb9b4de883f954";
+
+/// The network's own addresses, as the Infinity SDK has them.
+pub use infinity::{BEHOLDER, IDENTITY, canonical};
 /// This game's records server on Infinity (`crates/ob-records`): the address players' tokens for it are made for.
 pub const RECORDS: &str = "https://overbright.infinitymp.dev";
 /// This game's meeting server and relay on Infinity (UDP).
 pub const MEETING: &str = "overbright.infinitymp.dev:27021";
 
-/// An Identity Provider's address as the account store and the tokens are compared by: no trailing slash, no
-/// `#identity` tag, lower case, and the official one under its first name.
-pub fn canonical(address: &str) -> String {
-    let a = address.trim();
-    let a = a.strip_suffix("#identity").unwrap_or(a).trim_end_matches('/').to_ascii_lowercase();
-    if a == IDENTITY_ALIAS { IDENTITY.to_string() } else { a }
+/// Older releases whose lobbies this one can join: the same way to play and to talk to each other. To be emptied when a
+/// release changes either.
+const PLAYS_AS: [&str; 1] = ["0.17.0"];
+
+/// Whether this game, of version `ours`, can join a lobby of version `lobby`.
+pub fn plays_with(lobby: &str, ours: &str) -> bool {
+    lobby == ours || PLAYS_AS.contains(&lobby)
 }
 
 /// Text from the network as the menus may show it: no control characters, no edge spaces, at most `max` characters.
@@ -57,9 +58,20 @@ mod tests {
     #[test]
     fn the_official_addresses_are_one() {
         for a in ["https://id.anarqz.dev", "https://id.infinitymp.dev/", " HTTPS://ID.infinitymp.dev#identity "] {
-            assert_eq!(canonical(a), IDENTITY);
+            assert_eq!(canonical(a), canonical(IDENTITY));
         }
         assert_eq!(canonical("http://127.0.0.1:7999/"), "http://127.0.0.1:7999");
+    }
+
+    #[test]
+    fn the_app_id_is_this_game_s_and_no_secret() {
+        assert_eq!(infinity::app::AppKey::read(APP).unwrap().id(), GAME);
+    }
+
+    #[test]
+    fn a_lobby_of_0_17_0_is_joined() {
+        assert!(plays_with("0.17.0", "0.17.1") && plays_with("0.18.0", "0.18.0"));
+        assert!(!plays_with("0.16.0", "0.17.1") && !plays_with("0.18.0", "0.17.1") && !plays_with("", "0.17.1"));
     }
 
     #[test]

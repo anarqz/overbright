@@ -1,278 +1,127 @@
-//! The session at the Identity Provider: signed in with the shared account, once, and again only when the Identity
-//! Provider says the session is over or the player changed the account in the Launcher.
-//!
-//! Manners: a refused sign-in is not repeated for a minute (a wrong PIN for fifteen: tries are counted), a service that
-//! does not answer is asked again after 5 s, doubling to 2 minutes, and `Retry-After` is honoured.
-use crate::account::{self, Account, Lookup};
-use crate::http::{Http, Method, QUICK, Reply};
+//! The player's session at the Identity Provider: the Infinity SDK's ([`infinity::session`]), with the account the
+//! Infinity Launcher signed in. Here is only what this game adds: its App ID, its words, and its lobbies' passes.
+use crate::http::{Http, Method, QUICK};
+use infinity::account::{self, Account, Secret};
+use infinity::app::AppKey;
+pub use infinity::session::{Signed, Trouble};
 use serde_json::{Value, json};
-use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
-const API: &str = "/identity/v1";
-/// The longest `Retry-After` followed.
-const MAX_WAIT: Duration = Duration::from_secs(900);
-
-/// Why a call did not work.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Trouble {
-    /// Nobody is signed in on this device.
-    SignedOut,
-    /// The Identity Provider could not be reached.
-    Unreachable { retry: Duration },
-    /// It said no: its code, and how long to leave it alone.
-    Refused { code: String, retry: Duration },
-}
-
-impl Trouble {
-    /// For the player.
-    pub fn words(&self) -> String {
-        match self {
-            Trouble::SignedOut => "Sign in to Infinity in the Infinity Launcher first.".into(),
-            Trouble::Unreachable { .. } => "Infinity cannot be reached right now.".into(),
-            Trouble::Refused { code, .. } => match code.as_str() {
-                "PIN_WRONG" | "PROFILE_NOT_FOUND" | "PRESENCE_NOT_FOUND" => {
-                    "Your Infinity sign-in is no longer valid. Sign in again in the Infinity Launcher.".into()
-                }
-                "BANNED" => "This Infinity account is banned.".into(),
-                "DISCORD_REQUIRED" => {
-                    "Your gamertag must be tied to Discord to play online. The Infinity Launcher shows how.".into()
-                }
-                "PRIVACY_REQUIRED" => "Accept the Infinity privacy policy in the Infinity Launcher first.".into(),
-                "RATE_LIMITED" => "Too many tries. Wait a little and try again.".into(),
-                "ACCOUNT_UNREADABLE" => {
-                    "The Infinity sign-in on this device cannot be read. Sign in again in the Infinity Launcher.".into()
-                }
-                other => format!("Infinity said no ({other})."),
-            },
-        }
-    }
-
-    /// How long to wait before asking again.
-    pub fn retry(&self) -> Duration {
-        match self {
-            Trouble::SignedOut => Duration::from_secs(3),
-            Trouble::Unreachable { retry } | Trouble::Refused { retry, .. } => *retry,
-        }
+/// Why a call did not work, for the player. The sign-in is the Launcher's, so its words send them there.
+pub fn words(t: &Trouble) -> String {
+    match t {
+        Trouble::SignedOut => "Sign in to Infinity in the Infinity Launcher first.".into(),
+        Trouble::Refused { code, .. } => match code.as_str() {
+            "PIN_WRONG" | "PROFILE_NOT_FOUND" | "PRESENCE_NOT_FOUND" => {
+                "Your Infinity sign-in is no longer valid. Sign in again in the Infinity Launcher.".into()
+            }
+            "PRIVACY_REQUIRED" => "Accept the Infinity privacy policy in the Infinity Launcher first.".into(),
+            "ACCOUNT_UNREADABLE" => {
+                "The Infinity sign-in on this device cannot be read. Sign in again in the Infinity Launcher.".into()
+            }
+            _ => t.words(),
+        },
+        Trouble::Unreachable { .. } => t.words(),
     }
 }
 
-/// A session: `number` grows with every sign-in (what was told to the old one must be told again).
-#[derive(Clone, PartialEq, Eq)]
-pub struct Signed {
-    token: String,
-    pub name: String,
-    pub number: u64,
-}
+/// A folder with one made-up account in it, gone with it (tests).
+struct Folder(PathBuf);
 
-#[derive(Default)]
-struct Inner {
-    signed: Option<Signed>,
-    /// The account `signed` or `hold` is about.
-    account: Option<Account>,
-    /// No sign-in before this, and why.
-    hold: Option<(Instant, Trouble)>,
-    count: u64,
-    /// Failed tries to reach the service in a row.
-    misses: u32,
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 pub struct Session {
-    http: Http,
-    base: String,
-    /// Reads the shared store (tests: another reader).
-    read: Box<dyn Fn() -> Lookup + Send + Sync>,
-    inner: Mutex<Inner>,
-}
-
-/// Fills `ring` with the public keys of the Identity Provider at `identity`.
-pub fn fetch_keys(http: &Http, identity: &str, ring: &crate::token::Keyring) -> Result<(), String> {
-    let r = http.send(Method::Get, &format!("{}{API}/keys", crate::canonical(identity)), &[], None, QUICK)?;
-    if r.ok() { ring.fill(&r.body) } else { Err(r.code()) }
-}
-
-/// What a refusal asks for: `Retry-After`, else a minute (a quarter of an hour for a wrong PIN).
-fn refused(r: &Reply) -> Trouble {
-    let code = r.code();
-    let usual = Duration::from_secs(if code == "PIN_WRONG" { 900 } else { 60 });
-    Trouble::Refused { retry: r.retry_after.unwrap_or(usual).clamp(Duration::from_secs(1), MAX_WAIT), code }
+    sdk: infinity::session::Session,
+    /// The network makes out no pass for a lobby of this game when it is told the game: asked without from then on.
+    unnamed: AtomicBool,
+    own: Option<Folder>,
 }
 
 impl Session {
-    pub fn new(http: Http, identity: &str) -> Session {
-        let base = crate::canonical(identity);
-        let at = base.clone();
-        Session::with_reader(http, &base, Box::new(move || account::load(&at)))
+    /// The player this device is signed in as.
+    pub fn new(http: Http, identity: &str) -> Result<Session, String> {
+        Self::at(http, identity, None)
     }
 
-    pub(crate) fn with_reader(http: Http, base: &str, read: Box<dyn Fn() -> Lookup + Send + Sync>) -> Session {
-        Session { http, base: base.into(), read, inner: Mutex::default() }
+    /// Tests (the game's too): the player with this name and PIN, whoever is signed in on this device.
+    pub(crate) fn of(http: Http, identity: &str, name: &str, pin: &str) -> Result<Session, String> {
+        static NUMBER: AtomicU64 = AtomicU64::new(0);
+        let n = NUMBER.fetch_add(1, Ordering::Relaxed);
+        let own = Folder(std::env::temp_dir().join(format!("ob-infinity-account-{}-{n}", std::process::id())));
+        std::fs::create_dir_all(&own.0).map_err(|e| e.to_string())?;
+        let s = Self::at(http, identity, Some(own))?;
+        s.sign_in_as(name, pin)?;
+        Ok(s)
     }
 
-    fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    /// Tests: somebody else signs in, as the Launcher does it. Only for a session [`Session::of`] made.
+    pub(crate) fn sign_in_as(&self, name: &str, pin: &str) -> Result<(), String> {
+        let own = self.own.as_ref().ok_or("this session is the device's")?;
+        let who = Account { name: name.into(), secret: Secret::new(pin) };
+        account::put(&own.0.join(account::FILE), self.sdk.identity(), &who, false)
     }
 
-    fn url(&self, path: &str) -> String {
-        format!("{}{API}{path}", self.base)
-    }
-
-    fn end_token(&self, s: &Signed) {
-        let auth = format!("Bearer {}", s.token);
-        let _ = self.http.send(
-            Method::Delete,
-            &self.url("/presence"),
-            &[("Authorization", &auth)],
-            None,
-            Duration::from_secs(2),
-        );
+    fn at(http: Http, identity: &str, own: Option<Folder>) -> Result<Session, String> {
+        let log = infinity::Log::new(|line| log::info!("infinity: {line}"));
+        let folder = own.as_ref().map(|f| f.0.clone());
+        let sdk = infinity::session::Session::new(log, http, identity, AppKey::read(crate::APP)?, folder);
+        Ok(Session { sdk, unnamed: AtomicBool::new(false), own })
     }
 
     /// The session, signed in now when there is none.
     pub fn signed(&self) -> Result<Signed, Trouble> {
-        let mut i = self.lock();
-        let account = match (self.read)() {
-            Lookup::SignedIn(a) => a,
-            Lookup::SignedOut => {
-                i.account = None;
-                i.hold = None;
-                if let Some(old) = i.signed.take() {
-                    self.end_token(&old);
-                }
-                return Err(Trouble::SignedOut);
-            }
-            Lookup::Unreadable(why) => {
-                log::warn!("infinity: {why}");
-                return Err(Trouble::Refused { code: "ACCOUNT_UNREADABLE".into(), retry: Duration::from_secs(10) });
-            }
-        };
-        if i.account.as_ref() != Some(&account) {
-            // Another player, or a new key for the same one.
-            i.hold = None;
-            if let Some(old) = i.signed.take() {
-                self.end_token(&old);
-            }
-            i.account = Some(account.clone());
-        }
-        if let Some(s) = &i.signed {
-            return Ok(s.clone());
-        }
-        if let Some((until, why)) = &i.hold
-            && Instant::now() < *until
-        {
-            return Err(why.clone());
-        }
-        let body = json!({"name": account.name, "pin": account.secret.expose()}).to_string();
-        let answer = match self.http.send(Method::Post, &self.url("/presence"), &[], Some(body.as_bytes()), QUICK) {
-            Ok(r) if r.ok() && r.body["token"].is_string() => r.body,
-            Ok(r) => {
-                let t = refused(&r);
-                log::warn!("infinity: sign-in refused: {}", r.code());
-                i.hold = Some((Instant::now() + t.retry(), t.clone()));
-                return Err(t);
-            }
-            Err(e) => {
-                let t = self.miss(&mut i, &e);
-                i.hold = Some((Instant::now() + t.retry(), t.clone()));
-                return Err(t);
-            }
-        };
-        i.misses = 0;
-        i.hold = None;
-        i.count += 1;
-        let s = Signed {
-            token: answer["token"].as_str().unwrap_or_default().into(),
-            name: answer["name"].as_str().unwrap_or(&account.name).into(),
-            number: i.count,
-        };
-        log::info!("infinity: signed in");
-        i.signed = Some(s.clone());
-        Ok(s)
-    }
-
-    fn miss(&self, i: &mut Inner, why: &str) -> Trouble {
-        log::warn!("infinity: the Identity Provider does not answer: {why}");
-        let retry = Duration::from_secs((5u64 << i.misses.min(5)).min(120));
-        i.misses += 1;
-        Trouble::Unreachable { retry }
+        self.sdk.signed()
     }
 
     /// A request of the signed-in player; signs in (again) when needed. The answer, when it worked.
-    pub fn call(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<&Value>,
-        wait: Duration,
-    ) -> Result<(Value, Signed), Trouble> {
-        let bytes = body.map(Value::to_string);
-        let mut again = true;
-        loop {
-            let s = self.signed()?;
-            let auth = format!("Bearer {}", s.token);
-            let r = match self.http.send(
-                method,
-                &self.url(path),
-                &[("Authorization", &auth)],
-                bytes.as_deref().map(str::as_bytes),
-                wait,
-            ) {
-                Ok(r) => r,
-                Err(e) => return Err(self.miss(&mut self.lock(), &e)),
-            };
-            if r.ok() {
-                self.lock().misses = 0;
-                return Ok((r.body, s));
-            }
-            if r.status == 401 {
-                // The session is over: one new sign-in, unless another thread made it already.
-                let mut i = self.lock();
-                if i.signed.as_ref() == Some(&s) {
-                    i.signed = None;
-                    if !again {
-                        let t = refused(&r);
-                        i.hold = Some((Instant::now() + t.retry(), t.clone()));
-                        return Err(t);
-                    }
-                }
-                if again {
-                    again = false;
-                    continue;
-                }
-            }
-            return Err(refused(&r));
-        }
+    pub fn call(&self, method: Method, path: &str, body: Option<&Value>, wait: Duration) -> Result<Value, Trouble> {
+        self.sdk.call(method, path, body, wait)
     }
 
-    /// A token that tells the lobby at `audience` who this player is, and the player's gamertag.
-    pub fn token_for(&self, audience: &str) -> Result<(String, String), Trouble> {
-        let (a, _) = self.call(Method::Post, "/tokens", Some(&json!({"aud": audience})), QUICK)?;
-        match (a["token"].as_str(), a["name"].as_str()) {
-            (Some(t), Some(n)) => Ok((t.into(), n.into())),
-            _ => Err(Trouble::Refused { code: "NO_TOKEN".into(), retry: Duration::from_secs(60) }),
-        }
+    /// A pass for this game's server at `address`.
+    pub fn token_for(&self, address: &str) -> Result<String, Trouble> {
+        self.sdk.token_for(address)
     }
 
-    /// The Identity Provider's public keys (no sign-in needed).
+    /// A pass that tells the lobby at `audience` who this player is. One that names the game is good in no other. A
+    /// network that knows the game but not its lobbies' addresses gives one without, as every release up to 0.17.0 asks
+    /// for: a lobby takes both.
+    pub fn token_for_lobby(&self, audience: &str) -> Result<String, Trouble> {
+        if !self.unnamed.load(Ordering::Relaxed) {
+            match self.sdk.token_for(audience) {
+                Err(Trouble::Refused { code, .. }) if code == "SERVER_NOT_REGISTERED" => {
+                    self.unnamed.store(true, Ordering::Relaxed);
+                }
+                given => return given,
+            }
+        }
+        let a = self.call(Method::Post, "/tokens", Some(&json!({"aud": audience})), QUICK)?;
+        let none = || Trouble::Refused { code: "NO_TOKEN".into(), retry: Duration::from_secs(60) };
+        a["token"].as_str().map(Into::into).ok_or_else(none)
+    }
+
+    /// Fills `ring` with the Identity Provider's public keys (no sign-in needed).
     pub fn fetch_keys(&self, ring: &crate::token::Keyring) -> Result<(), String> {
-        fetch_keys(&self.http, &self.base, ring)
+        ring.fill(&self.sdk.keys()?)
     }
 
     /// The game ends: offline at once, instead of when the session runs out.
     pub fn end(&self) {
-        let old = self.lock().signed.take();
-        if let Some(s) = old {
-            self.end_token(&s);
-        }
+        self.sdk.end();
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::account::Secret;
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     /// What a made-up service saw: the method and path, the headers (lower case), the body.
     #[derive(Clone, Debug)]
@@ -328,8 +177,8 @@ pub(crate) mod tests {
         (url, seen)
     }
 
-    pub(crate) fn ann() -> Lookup {
-        Lookup::SignedIn(Account { name: "ann".into(), secret: Secret::new("123456") })
+    pub(crate) fn ann(url: &str) -> Session {
+        Session::of(Http::default(), url, "ann", "123456").unwrap()
     }
 
     fn count(seen: &Mutex<Vec<Seen>>, line: &str) -> usize {
@@ -338,55 +187,65 @@ pub(crate) mod tests {
 
     #[test]
     fn one_sign_in_serves_every_call_until_a_401() {
-        let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let expired = Arc::new(AtomicBool::new(false));
         let gone = expired.clone();
         let (url, seen) = serve(Arc::new(move |s| match s.line.as_str() {
             "POST /identity/v1/presence" => (200, json!({"token": "t", "name": "Ann"}), ""),
-            _ if gone.swap(false, std::sync::atomic::Ordering::SeqCst) => {
-                (401, json!({"error": {"code": "PRESENCE_NOT_FOUND"}}), "")
-            }
+            _ if gone.swap(false, Ordering::SeqCst) => (401, json!({"error": {"code": "PRESENCE_NOT_FOUND"}}), ""),
             _ => (200, json!({"token": "nplnid1.a.b", "name": "Ann"}), ""),
         }));
-        let s = Session::with_reader(Http::default(), &url, Box::new(ann));
-        assert_eq!(s.token_for("https://x.overbright.invalid").unwrap(), ("nplnid1.a.b".into(), "Ann".into()));
-        s.token_for("https://x.overbright.invalid").unwrap();
+        let s = ann(&url);
+        assert_eq!(s.token_for_lobby("https://x.overbright.invalid").unwrap(), "nplnid1.a.b");
+        s.token_for_lobby("https://x.overbright.invalid").unwrap();
         assert_eq!(count(&seen, "POST /identity/v1/presence"), 1);
-        expired.store(true, std::sync::atomic::Ordering::SeqCst);
-        s.token_for("https://x.overbright.invalid").unwrap();
+        expired.store(true, Ordering::SeqCst);
+        s.token_for_lobby("https://x.overbright.invalid").unwrap();
         assert_eq!(count(&seen, "POST /identity/v1/presence"), 2, "signed in again once");
-        assert_eq!(s.signed().unwrap().number, 2);
+        let me = s.signed().unwrap();
+        assert_eq!((me.number, me.name.as_str()), (2, "Ann"));
         s.end();
         assert_eq!(count(&seen, "DELETE /identity/v1/presence"), 1);
     }
 
+    /// The network with apps: it is told the game, and gives a lobby's pass without when it does not know the address.
     #[test]
-    fn a_refused_sign_in_is_left_alone_until_the_account_changes() {
-        let (url, seen) = serve(Arc::new(|_| (401, json!({"error": {"code": "PIN_WRONG"}}), "")));
-        let who = Arc::new(Mutex::new(ann()));
-        let reader = who.clone();
-        let s = Session::with_reader(Http::default(), &url, Box::new(move || reader.lock().unwrap().clone()));
-        for _ in 0..3 {
-            let t = s.signed().err().unwrap();
-            assert_eq!(t, Trouble::Refused { code: "PIN_WRONG".into(), retry: Duration::from_secs(900) });
-            assert!(t.words().contains("Infinity Launcher"));
-        }
-        assert_eq!(seen.lock().unwrap().len(), 1, "asked once");
-        *who.lock().unwrap() = Lookup::SignedIn(Account { name: "ann".into(), secret: Secret::new("654321") });
-        let _ = s.signed();
-        assert_eq!(seen.lock().unwrap().len(), 2, "a new PIN is tried");
-        *who.lock().unwrap() = Lookup::SignedOut;
-        assert_eq!(s.signed().err(), Some(Trouble::SignedOut));
+    fn a_lobby_s_pass_names_the_game_where_it_may() {
+        let ask = |knows: bool| {
+            let (url, seen) = serve(Arc::new(move |s| {
+                let b: Value = serde_json::from_slice(&s.body).unwrap_or(Value::Null);
+                match s.line.as_str() {
+                    "POST /identity/v1/presence" => {
+                        (200, json!({"token": "t", "name": "Ann", "uid": "u-ann", "apps": true}), "")
+                    }
+                    _ if b["game"].is_null() => (200, json!({"token": "without"}), ""),
+                    _ if knows && b["game"] == crate::GAME && b["appKey"] == crate::APP => {
+                        (200, json!({"token": "with"}), "")
+                    }
+                    _ => (403, json!({"error": {"code": "SERVER_NOT_REGISTERED"}}), ""),
+                }
+            }));
+            let s = ann(&url);
+            let got: Vec<String> = (0..2).map(|_| s.token_for_lobby("https://x.overbright.invalid").unwrap()).collect();
+            // The records server is told the game, or it is no server of this game.
+            assert_eq!(s.token_for("https://records.example.net").is_ok(), knows);
+            (got, count(&seen, "POST /identity/v1/tokens"))
+        };
+        assert_eq!(ask(true), (vec!["with".to_string(); 2], 3));
+        assert_eq!(ask(false), (vec!["without".to_string(); 2], 4), "refused once, not at every lobby");
     }
 
     #[test]
-    fn waits_are_honoured() {
-        let (url, _) = serve(Arc::new(|_| (429, json!({"error": {"code": "RATE_LIMITED"}}), "Retry-After: 7\r\n")));
-        let s = Session::with_reader(Http::default(), &url, Box::new(ann));
-        assert_eq!(s.signed().err().unwrap().retry(), Duration::from_secs(7));
-        // Nobody listens: 5 s, then longer.
-        let s = Session::with_reader(Http::default(), "http://127.0.0.1:9", Box::new(ann));
-        assert_eq!(s.signed().err(), Some(Trouble::Unreachable { retry: Duration::from_secs(5) }));
-        let waits: Vec<u64> = (0..7).map(|_| s.miss(&mut s.lock(), "x").retry().as_secs()).collect();
-        assert_eq!(waits, [10, 20, 40, 80, 120, 120, 120]);
+    fn a_refused_sign_in_is_left_alone_and_sends_the_player_to_the_launcher() {
+        let (url, seen) = serve(Arc::new(|_| (401, json!({"error": {"code": "PIN_WRONG"}}), "")));
+        let s = ann(&url);
+        for _ in 0..3 {
+            let t = s.signed().err().unwrap();
+            assert_eq!(t, Trouble::Refused { code: "PIN_WRONG".into(), retry: Duration::from_secs(900) });
+            assert!(words(&t).contains("Infinity Launcher"));
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1, "asked once");
+        assert!(words(&Trouble::SignedOut).contains("Infinity Launcher"));
+        let banned = Trouble::Refused { code: "BANNED".into(), retry: Duration::ZERO };
+        assert_eq!(words(&banned), banned.words());
     }
 }

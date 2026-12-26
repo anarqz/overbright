@@ -1,15 +1,16 @@
 //! Making or joining a lobby, on a thread of its own: the name, the keys, the meeting server and the token are all
 //! asked over the network, and the game goes on drawing meanwhile.
 use super::config::Config;
-use ob_online::net::{DEFAULT_PORT, Net, OnlineConfig, Pass, Role};
 use ob_infinity::service::Papers;
 use ob_infinity::token::{Keyring, audience};
+use ob_online::net::{DEFAULT_PORT, Net, OnlineConfig, Pass, Role};
 use ob_presence::Feed;
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
-pub(super) type Started = Result<(Net, Receiver<Feed>), String>;
+/// The connection, and the gamertag it was made under.
+pub(super) type Started = Result<(Net, Receiver<Feed>, String), String>;
 
 pub(super) struct Starting {
     pub(super) rx: Receiver<Started>,
@@ -35,7 +36,7 @@ pub(super) fn begin(
     let run = move || {
         // Given up while it was under way: the lobby is left at once.
         if let Err(unsent) = tx.send(start(&cfg, &papers, local, code.as_deref()))
-            && let Ok((net, _)) = unsent.0
+            && let Ok((net, ..)) = unsent.0
         {
             net.close();
         }
@@ -90,7 +91,7 @@ fn start(cfg: &Config, papers: &Papers, local: Local, code: Option<&str>) -> Sta
     let keys = if code.is_none() { papers.keys()? } else { papers.keyring() };
     let asked = papers.clone();
     let online = OnlineConfig {
-        name,
+        name: name.clone(),
         role,
         rendezvous: Some(rendezvous),
         relay: cfg.relay,
@@ -100,7 +101,8 @@ fn start(cfg: &Config, papers: &Papers, local: Local, code: Option<&str>) -> Sta
             gate: ob_server::Gate::new(move |ask| check(&keys, ask)),
         }),
     };
-    Net::start(&online, local.car, 0x336699, local.names, Some(local.tracks))
+    let (net, rx) = Net::start(&online, local.car, 0x336699, local.names, Some(local.tracks))?;
+    Ok((net, rx, name))
 }
 
 /// Hosting: a room code nobody has seen before, and the usual port when it is free.

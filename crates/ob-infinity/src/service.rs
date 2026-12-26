@@ -1,10 +1,9 @@
 //! The Infinity services on threads of their own. The game reads a [`Snapshot`] (when [`Service::revision`] moved) and
 //! sends what it wants; it never waits on a socket. Two threads: one holds the friends' long poll, the other does
 //! everything else.
-use crate::account::{Account, Lookup, Secret};
 use crate::beholder::{Beholder, Hosted, Lobby};
 use crate::http::{Http, Method, QUICK, segment};
-use crate::identity::{Session, Trouble};
+use crate::identity::{Session, Trouble, words};
 use crate::records::{self, Event, Stats, What};
 use crate::token::{Keyring, code_of, code_shaped};
 use crate::{GAME, clean, unix_now};
@@ -142,7 +141,7 @@ impl Shared {
     fn trouble(&self, t: &Trouble) {
         let status = match t {
             Trouble::SignedOut => Status::SignedOut,
-            t => Status::Problem(t.words()),
+            t => Status::Problem(words(t)),
         };
         self.update(|s| {
             if status == Status::SignedOut {
@@ -175,11 +174,11 @@ pub struct Papers(Arc<Shared>);
 impl Papers {
     /// The gamertag this device is signed in with.
     pub fn name(&self) -> Result<String, String> {
-        self.0.session.signed().map(|s| s.name).map_err(|t| t.words())
+        self.0.session.signed().map(|s| s.name).map_err(|t| words(&t))
     }
     /// A token for the lobby with this room part. Waits for the network.
     pub fn token(&self, room_part: &str) -> Result<String, String> {
-        self.0.session.token_for(&crate::token::audience(room_part)).map(|(t, _)| t).map_err(|t| t.words())
+        self.0.session.token_for_lobby(&crate::token::audience(room_part)).map_err(|t| words(&t))
     }
     /// The keys, fetched first when there are none. Waits for the network.
     pub fn keys(&self) -> Result<Keyring, String> {
@@ -200,18 +199,22 @@ impl Papers {
 impl Service {
     pub fn start(cfg: &Config) -> Result<Service, String> {
         let http = Http::default();
-        let session = Session::new(http.clone(), &cfg.identity);
+        let session = Session::new(http.clone(), &cfg.identity)?;
         Self::start_with(cfg, http, session)
     }
 
     /// Tests (the game's too): as the player with this name and PIN, whoever is signed in on this device.
     #[doc(hidden)]
     pub fn start_as(cfg: &Config, name: &str, pin: &str) -> Result<Service, String> {
-        let who = Account { name: name.into(), secret: Secret::new(pin) };
         let http = Http::default();
-        let read = Box::new(move || Lookup::SignedIn(who.clone()));
-        let session = Session::with_reader(http.clone(), &crate::canonical(&cfg.identity), read);
+        let session = Session::of(http.clone(), &cfg.identity, name, pin)?;
         Self::start_with(cfg, http, session)
+    }
+
+    /// Tests: somebody else signs in while a service of [`Service::start_as`] runs.
+    #[doc(hidden)]
+    pub fn sign_in_as(&self, name: &str, pin: &str) -> Result<(), String> {
+        self.shared.session.sign_in_as(name, pin)
     }
 
     fn start_with(cfg: &Config, http: Http, session: Session) -> Result<Service, String> {
@@ -347,14 +350,17 @@ impl Drop for Service {
 fn friends_loop(s: &Shared) {
     let mut cursor: Option<u64> = None;
     while !s.stopping() {
+        let me = s.session.signed().map(|me| me.name);
         let path = cursor.map_or_else(|| "/friends".to_string(), |c| format!("/friends?since={c}"));
         match s.session.call(Method::Get, &path, None, LONG_POLL) {
-            Ok((answer, me)) => {
+            // Somebody else signed in meanwhile: these are not their friends.
+            Ok(_) if s.session.signed().map(|me| me.name) != me => cursor = None,
+            Ok(answer) => {
                 cursor = answer["cursor"].as_u64();
                 let (friends, requests) = read_friends(&answer);
                 s.update(|n| {
                     n.status = Status::Online;
-                    n.name = Some(me.name);
+                    n.name = me.ok();
                     n.friends = friends;
                     n.requests = requests;
                 });
@@ -467,11 +473,11 @@ impl Work<'_> {
             Job::Invite { to, code } => {
                 let body = json!({"to": [to], "data": invite_data(&code), "game": GAME});
                 match s.session.call(Method::Post, "/invites", Some(&body), QUICK) {
-                    Ok((a, _)) if a["sent"].as_array().is_some_and(|v| !v.is_empty()) => {
+                    Ok(a) if a["sent"].as_array().is_some_and(|v| !v.is_empty()) => {
                         s.notice(format!("Invitation sent to {to}"))
                     }
                     Ok(_) => s.notice(format!("{to} is not on your friends list")),
-                    Err(t) => s.notice(t.words()),
+                    Err(t) => s.notice(words(&t)),
                 }
             }
             Job::Accept(name) => {
@@ -480,7 +486,7 @@ impl Work<'_> {
                         s.update(|n| n.requests.retain(|r| *r != name));
                         s.notice(format!("{name} is now your friend"));
                     }
-                    Err(t) => s.notice(t.words()),
+                    Err(t) => s.notice(words(&t)),
                 }
             }
         }
@@ -526,7 +532,16 @@ impl Work<'_> {
 
     fn activity(&mut self) {
         let want = lock(&self.shared.wanted).playing.clone();
-        let Ok(me) = self.shared.session.signed() else { return };
+        let me = match self.shared.session.signed() {
+            Ok(me) => me,
+            // Signed out in the Launcher: it shows now, not when the friends' long answer comes.
+            Err(t @ Trouble::SignedOut) => return self.shared.trouble(&t),
+            Err(_) => return,
+        };
+        if lock(&self.shared.seen).name.as_deref() != Some(me.name.as_str()) {
+            // Somebody else signed in there, or this player has a new gamertag.
+            self.shared.update(|n| n.name = Some(me.name.clone()));
+        }
         match &self.activity {
             Some((was, number, at)) if (*was == want && *number == me.number) || at.elapsed() < ACTIVITY_GAP => return,
             // Nothing was ever told: nothing to take back.
@@ -542,9 +557,9 @@ impl Work<'_> {
         };
         // A refusal is not repeated until something changes or the player signs in again.
         if let Err(t) = &r {
-            log::warn!("infinity: activity: {}", t.words());
+            log::warn!("infinity: activity: {}", words(t));
         }
-        self.activity = Some((want, r.map_or(me.number, |(_, s)| s.number), Instant::now()));
+        self.activity = Some((want, me.number, Instant::now()));
     }
 
     fn invites(&mut self) {
@@ -554,7 +569,7 @@ impl Work<'_> {
         }
         let r = self.shared.session.call(Method::Get, &format!("/invites?game={GAME}"), None, QUICK);
         let new: Vec<Invite> = match &r {
-            Ok((a, _)) => a["invites"]
+            Ok(a) => a["invites"]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -653,8 +668,7 @@ mod tests {
             records: None,
             records_file: None,
         };
-        let s = Service::start_with(&cfg, Http::default(), Session::with_reader(Http::default(), &url, Box::new(ann)))
-            .unwrap();
+        let s = Service::start_with(&cfg, Http::default(), ann(&url)).unwrap();
         until("online", || s.snapshot().status == Status::Online);
         let n = s.snapshot();
         assert_eq!((n.name.as_deref(), n.friends[0].name.as_str(), n.friends[0].online), (Some("Ann"), "Bob", true));
