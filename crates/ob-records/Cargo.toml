@@ -1,6 +1,6 @@
 [package]
 name = "ob-records"
-version.workspace = true
+version = "0.17.1"
 edition.workspace = true
 description = "Overbright's server on the Infinity network: every player's races, laps and lobby visits in one SQLite file, their records and the boards over HTTP, and the meeting server lobbies are found through."
 license.workspace = true
@@ -9,6 +9,8 @@ publish = false
 # A program of its own, never part of the game (docs/developing/infinity.md, "The server").
 [dependencies]
 ob-infinity = { path = "../ob-infinity" }
+# The server's side of the Infinity SDK: who a pass is of, for which game, by the network's keys.
+infinity.workspace = true
 ob-net = { path = "../ob-net" }
 ob-server = { path = "../ob-server", default-features = false }
 log.workspace = true

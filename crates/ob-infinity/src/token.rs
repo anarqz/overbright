@@ -151,9 +151,17 @@ pub mod test_issuer {
         pub fn keys(&self) -> Value {
             serde_json::json!({"issuer": self.iss, "keys": [{"kid": "id1", "publicKey": B64.encode(self.key.public_key().as_ref())}]})
         }
+        /// A pass that names no game, as the games from before the network's apps ask for.
         pub fn sign(&self, name: &str, aud: &str, now: u64) -> String {
-            let claims = serde_json::json!({"v": 1, "iss": self.iss, "kid": "id1", "sub": name.to_lowercase(), "uid": "u1",
-                "name": name, "aud": aud, "iat": now, "exp": now + 600});
+            self.sign_for(name, aud, None, now)
+        }
+        /// With a `game`: good in that one alone.
+        pub fn sign_for(&self, name: &str, aud: &str, game: Option<&str>, now: u64) -> String {
+            let mut claims = serde_json::json!({"v": 1, "iss": self.iss, "kid": "id1", "sub": name.to_lowercase(),
+                "uid": format!("u-{}", name.to_lowercase()), "name": name, "aud": aud, "iat": now, "exp": now + 600});
+            if let Some(game) = game {
+                claims["game"] = game.into();
+            }
             let input = format!("{PREFIX}.{}", B64.encode(claims.to_string()));
             let sig = self.key.sign(input.as_bytes());
             format!("{input}.{}", B64.encode(sig.as_ref()))

@@ -101,8 +101,12 @@ fn made_up_infinity() -> (String, Arc<Mutex<Kept>>) {
 fn records_server(identity: &str, db: &std::path::Path) -> (String, Sender<()>, Receiver<()>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
-    let app = ob_records::App::new(ob_records::store::Store::open(db).unwrap(), &url, identity);
-    app.watch_keys(identity);
+    let network = ob_records::Network {
+        identity: identity.into(),
+        key_file: db.with_extension("key"),
+        secret: String::new(),
+    };
+    let app = ob_records::App::new(ob_records::store::Store::open(db).unwrap(), &url, network).unwrap();
     let ((stop, stopped), (closed, done)) = (channel::<()>(), channel());
     std::thread::spawn(move || {
         let waker = Arc::new(Mutex::new((false, None::<std::task::Waker>)));
@@ -466,6 +470,9 @@ fn a_race_in_a_lobby_is_recorded() {
     for end in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{end}", db.display()));
     }
+    for end in ["key", "key.network"] {
+        let _ = std::fs::remove_file(db.with_extension(end));
+    }
     for name in ["Ann", "Bob"] {
         let _ =
             std::fs::remove_dir_all(home_of(name));
@@ -635,6 +642,9 @@ fn a_lobby_is_a_game_room_with_chat_and_races() {
     std::thread::sleep(Duration::from_millis(100));
     for end in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{end}", db.display()));
+    }
+    for end in ["key", "key.network"] {
+        let _ = std::fs::remove_file(db.with_extension(end));
     }
     for name in ["Ann", "Bob"] {
         let _ =

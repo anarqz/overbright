@@ -2,14 +2,35 @@
 use ob_infinity::http::{Http, Method, QUICK};
 use ob_infinity::records::{Ended, test_race};
 use ob_infinity::token::test_issuer::Issuer;
-use ob_records::{App, store::Store};
+use ob_records::{App, Network, store::Store};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-#[test]
-fn games_tell_and_read() {
+/// A folder of one test's own, gone with it.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(test: &str) -> Folder {
+        let dir = std::env::temp_dir().join(format!("ob-records-{}-{test}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Folder(dir)
+    }
+    fn network(&self, identity: &str) -> Network {
+        Network { identity: identity.into(), key_file: self.0.join("infinity.key"), secret: String::new() }
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A made-up Identity Provider that only names its keys.
+fn identity() -> String {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let identity = format!("http://{}", l.local_addr().unwrap());
     let keys = Issuer::new(&identity, 4).keys().to_string();
@@ -19,10 +40,15 @@ fn games_tell_and_read() {
             let _ = write!(c, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{keys}", keys.len());
         }
     });
+    identity
+}
+
+#[test]
+fn games_tell_and_read() {
+    let (identity, folder) = (identity(), Folder::new("tell"));
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
-    let app = App::new(Store::memory().unwrap(), &format!("{url}/"), &identity);
-    app.watch_keys(&identity);
+    let app = App::new(Store::memory().unwrap(), &format!("{url}/"), folder.network(&identity)).unwrap();
     std::thread::spawn(move || ob_records::serve(app, l, std::future::pending()));
 
     let http = Http::default();
@@ -69,12 +95,78 @@ fn games_tell_and_read() {
     assert_eq!(post("Bob", &url, "{}").status, 400);
 }
 
+/// The passes of the released games name no game. One that names this game is as good, one for another game is not. The
+/// network's keys are kept, so that a server that starts while the network is away knows its players.
+#[test]
+fn a_pass_is_for_this_game_and_the_keys_are_kept() {
+    let (identity, folder) = (identity(), Folder::new("game"));
+    let http = Http::default();
+    // It never stops in a test, and holds its key as long: the second one starts from a copy of what is kept.
+    let start = |network: Network| {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let app = App::new(Store::memory().unwrap(), "https://records.example.net", network).unwrap();
+        let url = format!("http://{}/v1/events", l.local_addr().unwrap());
+        std::thread::spawn(move || ob_records::serve(app, l, std::future::pending()));
+        url
+    };
+    let says = |url: &str, game: Option<&str>| {
+        let aud = "https://records.example.net";
+        let t = Issuer::new(&identity, 4).sign_for("Ann", aud, game, ob_infinity::unix_now());
+        let body = json!({"version": "0.17.0", "events": []}).to_string();
+        let auth = format!("Bearer {t}");
+        http.send(Method::Post, url, &[("Authorization", &auth)], Some(body.as_bytes()), QUICK).unwrap().status
+    };
+    let url = start(folder.network(&identity));
+    let end = Instant::now() + Duration::from_secs(10);
+    while says(&url, None) != 200 {
+        assert!(Instant::now() < end, "the keys");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!([None, Some("overbright"), Some("mkwmp")].map(|g| says(&url, g)), [200, 200, 401]);
+
+    let kept = folder.0.join("infinity.key.network");
+    let end = Instant::now() + Duration::from_secs(5);
+    while !kept.is_file() {
+        assert!(Instant::now() < end, "the keys are kept");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The same Identity Provider by name, but this one hears nothing from it.
+    let mut old: Value = serde_json::from_slice(&std::fs::read(&kept).unwrap()).unwrap();
+    old["identity"] = json!("http://127.0.0.1:9");
+    let away = Folder::new("away");
+    std::fs::write(away.0.join("infinity.key.network"), old.to_string()).unwrap();
+    let url = start(away.network("http://127.0.0.1:9"));
+    let mut t = Issuer::new(&identity, 4);
+    t.iss = "http://127.0.0.1:9".into();
+    let auth = format!("Bearer {}", t.sign("Ann", "https://records.example.net", ob_infinity::unix_now()));
+    let r = http.send(Method::Post, &url, &[("Authorization", &auth)], Some(b"{\"version\":\"1\",\"events\":[]}"), QUICK);
+    assert_eq!(r.unwrap().status, 200, "at once, with nobody to ask");
+}
+
+/// A server with the app's secret runs; with another app's, or with none that can be read, it says why and does not.
+#[test]
+fn the_app_s_secret_is_of_this_app() {
+    let folder = Folder::new("secret");
+    let open = |secret: &str, file: &str| {
+        let network = Network { secret: secret.into(), key_file: folder.0.join(file), ..folder.network("http://127.0.0.1:9") };
+        App::new(Store::memory().unwrap(), "https://records.example.net", network).map(|_| ())
+    };
+    let made_up = "A".repeat(43);
+    assert_eq!(open(&format!("secret_overbright_{made_up}\n"), "a"), Ok(()));
+    for bad in [format!("secret_mkwmp_{made_up}"), format!("app_overbright_{made_up}"), "x".into()] {
+        let why = open(&bad, "b").unwrap_err();
+        assert!(!why.contains(&made_up), "{why}");
+    }
+}
+
 #[test]
 fn every_request_counts_against_the_address_its_proxy_names() {
     use ob_records::flood::{Flood, Mode};
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
-    let app = App::with_flood(Store::memory().unwrap(), &url, "http://127.0.0.1:9", Flood::new(Mode::Enforce));
+    let folder = Folder::new("flood");
+    let network = folder.network("http://127.0.0.1:9");
+    let app = App::with_flood(Store::memory().unwrap(), &url, network, Flood::new(Mode::Enforce)).unwrap();
     std::thread::spawn(move || ob_records::serve(app, l, std::future::pending()));
     let http = Http::default();
     let get = |from: &str| {
@@ -82,8 +174,11 @@ fn every_request_counts_against_the_address_its_proxy_names() {
         http.send(Method::Get, &format!("{url}/v1/boards/month"), &h, None, QUICK).unwrap()
     };
     // 300 at once, then over the budget: refused (enforce), and only for that address.
-    let first_refused = (0..400).position(|_| get("10.0.0.1, 198.51.100.9").status == 429).expect("refused");
-    assert!((295..=305).contains(&first_refused), "{first_refused}");
+    let began = Instant::now();
+    let first_refused = (0..2000).position(|_| get("10.0.0.1, 198.51.100.9").status == 429).expect("refused");
+    // The budget grows by 10 a second meanwhile, which counts on a busy computer.
+    let most = 305 + began.elapsed().as_millis() as usize / 100;
+    assert!((295..=most).contains(&first_refused), "{first_refused} of {most}");
     assert_eq!(get("198.51.100.9").code(), "RATE_LIMITED");
     assert_eq!(get("198.51.100.10").status, 200, "another address is another player");
     assert_eq!(get("10.0.0.1, 198.51.100.10").status, 200, "the proxy's own (last) entry is the one that counts");

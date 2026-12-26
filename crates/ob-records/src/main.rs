@@ -1,10 +1,11 @@
 //! `ob-records`: the server of docs/developing/infinity.md as a program.
 use ob_records::flood::{Flood, Mode};
-use ob_records::{App, store::Store};
+use ob_records::{App, Network, store::Store};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
 const USAGE: &str = "usage: ob-records --db FILE --url URL [--bind ADDR:PORT] [--identity URL]
+                  [--key-file FILE] [--secret-file FILE]
                   [--meeting ADDR:PORT [--meeting-identity FILE] [--relay]] [--flood off|watch|enforce]
        ob-records export NAME --db FILE     everything kept of a player, as JSON
        ob-records delete NAME --db FILE     forget a player
@@ -14,6 +15,10 @@ const USAGE: &str = "usage: ob-records --db FILE --url URL [--bind ADDR:PORT] [-
   --url URL                this server's public address, as the games are told it: players' tokens are for it
   --bind ADDR:PORT         where to listen for HTTP, behind your TLS proxy (default 127.0.0.1:7300)
   --identity URL           the Identity Provider whose accounts play here (default: Infinity's)
+  --key-file FILE          the server's own key, made if missing (default: infinity.key beside the database); the
+                           network's public keys are kept beside it
+  --secret-file FILE       the app's secret, for a server of the app's own developer; also OVERBRIGHT_APP_SECRET_FILE=FILE
+                           or OVERBRIGHT_APP_SECRET=SECRET (the flag wins, then the file). Not needed
   --meeting ADDR:PORT      also run the meeting server lobbies are found through, on this UDP port
   --meeting-identity FILE  keep its certificate in FILE (made if missing)
   --relay                  the meeting server also relays for players who cannot reach their host directly
@@ -37,6 +42,8 @@ struct Args {
     url: Option<String>,
     bind: Option<SocketAddr>,
     identity: Option<String>,
+    key_file: Option<PathBuf>,
+    secret_file: Option<PathBuf>,
     meeting: Option<SocketAddr>,
     meeting_identity: Option<PathBuf>,
     relay: bool,
@@ -54,6 +61,8 @@ fn args() -> Args {
             "--url" => a.url = Some(val()),
             "--bind" => a.bind = Some(val().parse().unwrap_or_else(|_| usage())),
             "--identity" => a.identity = Some(val()),
+            "--key-file" => a.key_file = Some(val().into()),
+            "--secret-file" => a.secret_file = Some(val().into()),
             "--meeting" => a.meeting = Some(val().parse().unwrap_or_else(|_| usage())),
             "--meeting-identity" => a.meeting_identity = Some(val().into()),
             "--relay" => a.relay = true,
@@ -62,6 +71,21 @@ fn args() -> Args {
         }
     }
     a
+}
+
+/// The app's secret, when there is one. A file that was named and cannot be read ends the start: the server would else run
+/// as somebody it is not meant to be.
+fn secret(file: Option<PathBuf>) -> String {
+    let file =
+        file.or_else(|| std::env::var_os("OVERBRIGHT_APP_SECRET_FILE").filter(|v| !v.is_empty()).map(Into::into));
+    match file {
+        Some(f) => match std::fs::read_to_string(&f) {
+            Ok(s) if !s.trim().is_empty() => s,
+            Ok(_) => fail(format!("{}: there is no secret in it", f.display())),
+            Err(e) => fail(format!("{}: {e}", f.display())),
+        },
+        None => std::env::var("OVERBRIGHT_APP_SECRET").unwrap_or_default(),
+    }
 }
 
 fn main() {
@@ -109,9 +133,12 @@ fn main() {
         log::info!("meeting server on UDP {}{}", h.local_addr(), if a.relay { ", with the relay" } else { "" });
         h
     });
-    let identity = a.identity.unwrap_or_else(|| ob_infinity::IDENTITY.into());
-    let app = App::with_flood(store, &url, &identity, flood);
-    app.watch_keys(&identity);
+    let network = Network {
+        identity: a.identity.unwrap_or_else(|| infinity::IDENTITY.into()),
+        key_file: a.key_file.unwrap_or_else(|| db.with_file_name("infinity.key")),
+        secret: secret(a.secret_file),
+    };
+    let app = App::with_flood(store, &url, network, flood).unwrap_or_else(|e| fail(e));
     let bind = a.bind.unwrap_or(SocketAddr::from(([127, 0, 0, 1], 7300)));
     let l = std::net::TcpListener::bind(bind).unwrap_or_else(|e| fail(format!("{bind}: {e}")));
     log::info!("records of {url} in {}, on http://{bind}", db.display());

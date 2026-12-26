@@ -65,7 +65,7 @@ ob-records --db records.db --url https://records.example --meeting 0.0.0.0:27021
 ```
 
 It listens for HTTP on `127.0.0.1:7300`, behind a TLS proxy of yours. `--url` must be the address the games are given in
-`OVERBRIGHT_RECORDS`, because players' tokens are addressed to it. The meeting server's UDP port must be open to the
+`OVERBRIGHT_RECORDS`, because players' passes are addressed to it. The meeting server's UDP port must be open to the
 internet. With `--relay` the traffic of players who cannot reach each other passes through this machine.
 
 | Request | Answer |
@@ -75,6 +75,20 @@ internet. With `--relay` the traffic of players who cannot reach each other pass
 | `GET /v1/boards/month[?last=1]` | The month's points. |
 | `GET /v1/boards/{mode}/{track}?by=lap\|race\|score&laps=N&reverse=1` | The best on a track. |
 | `GET /v1/health` | Whether it runs. |
+
+Who a player is comes from the [Infinity SDK](https://github.com/InfinityMP/infinity-sdk) (`infinity::server`). A pass is
+checked here, with the network's public keys and nobody asked: its signature, its time, that it is addressed to `--url`,
+and its `game`. One that names no game is good, because the games up to 0.17.0 ask for such passes; one for another game is
+refused. The meeting server and the relay know no accounts: the host of a lobby checks its players itself.
+
+Two files are made beside the database: `infinity.key` (`--key-file`), the server's own key, which only one server at a time
+can use, and `infinity.key.network`, the network's public keys. With the second, a server that starts while the
+network is away knows its players at once.
+
+**The app's secret is not needed.** The server is in no list and reports no results to another, which is all that a secret
+is for; players' passes are made out to it because its address is the app's records server on the network's site. If it is
+ever to run as the app's own, `--secret-file FILE`, `OVERBRIGHT_APP_SECRET_FILE=FILE` or `OVERBRIGHT_APP_SECRET=SECRET` gives
+it the secret. One of another app, or a file that cannot be read, ends the start with the reason; the secret is in no log.
 
 ### What it stores
 

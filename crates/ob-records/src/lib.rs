@@ -8,4 +8,4 @@ pub mod flood;
 mod http;
 pub mod store;
 
-pub use http::{App, serve};
+pub use http::{App, Network, serve};

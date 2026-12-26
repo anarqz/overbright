@@ -8,27 +8,35 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use ob_infinity::http::Http;
+use infinity::server::{Config, Server};
 use ob_infinity::records::{Batch, MAX_EVENT_BYTES, MAX_EVENTS, MODES};
-use ob_infinity::token::Keyring;
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-const KEYS_EVERY: Duration = Duration::from_secs(1800);
-/// The least time between two fetches of the keys.
-const KEYS_GAP: Duration = Duration::from_secs(30);
 /// Requests a player may make at once, and how long one takes to come back.
 const BURST: f64 = 20.0;
 const REFILL: Duration = Duration::from_secs(3);
 
+/// The Infinity network this server belongs to.
+#[derive(Clone, Default)]
+pub struct Network {
+    /// The Identity Provider whose players it knows.
+    pub identity: String,
+    /// The server's own key, made on the first start. The network's public keys are kept beside it (`.network`), so a
+    /// start while the network is away lets players in too.
+    pub key_file: PathBuf,
+    /// The app's secret, which makes the server the app's own. Empty: none. It must never be in a log.
+    pub secret: String,
+}
+
 pub struct App {
     store: Mutex<Store>,
-    keys: Keyring,
-    /// This server's public address: what the tokens are for.
-    url: String,
+    /// Checks the passes, and keeps the network's keys fresh on a thread of its own.
+    network: Server,
     buckets: Mutex<HashMap<String, (f64, Instant)>>,
     flood: Arc<Flood>,
 }
@@ -53,47 +61,26 @@ impl From<rusqlite::Error> for No {
 }
 
 impl App {
-    /// With the flood rule watching ([`crate::flood::Mode::Watch`]).
-    pub fn new(store: Store, url: &str, identity: &str) -> Arc<App> {
-        App::with_flood(store, url, identity, Flood::new(Default::default()))
+    /// With the flood rule watching ([`crate::flood::Mode::Watch`]). `url`: this server's public address, which the
+    /// passes are made out to. `Err`: why the server cannot run, in plain words.
+    pub fn new(store: Store, url: &str, network: Network) -> Result<Arc<App>, String> {
+        App::with_flood(store, url, network, Flood::new(Default::default()))
     }
 
     /// `flood`: the rule, shared with the meeting server.
-    pub fn with_flood(store: Store, url: &str, identity: &str, flood: Arc<Flood>) -> Arc<App> {
-        Arc::new(App {
-            store: Mutex::new(store),
-            keys: Keyring::new(identity),
-            url: url.trim().trim_end_matches('/').into(),
-            buckets: Mutex::default(),
-            flood,
-        })
-    }
-
-    /// Keeps the Identity Provider's keys fresh, on a thread of its own.
-    pub fn watch_keys(self: &Arc<App>, identity: &str) {
-        let (app, identity) = (Arc::downgrade(self), identity.to_string());
-        std::thread::spawn(move || {
-            let http = Http::default();
-            let mut due = Instant::now();
-            while let Some(app) = app.upgrade() {
-                if Instant::now() >= due {
-                    let r = ob_infinity::identity::fetch_keys(&http, &identity, &app.keys);
-                    if let Err(e) = &r {
-                        log::warn!("the Identity Provider's keys: {e}");
-                    }
-                    due = Instant::now() + if r.is_ok() { KEYS_EVERY } else { KEYS_GAP };
-                    app.keys.take_missed();
-                    drop(app);
-                    std::thread::sleep(KEYS_GAP);
-                    continue;
-                }
-                if app.keys.take_missed() {
-                    due = Instant::now();
-                }
-                drop(app);
-                std::thread::sleep(Duration::from_secs(1));
-            }
-        });
+    pub fn with_flood(store: Store, url: &str, network: Network, flood: Arc<Flood>) -> Result<Arc<App>, String> {
+        let network = Server::open(Config {
+            secret_key: network.secret,
+            game: ob_infinity::GAME.into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            address: url.into(),
+            key_file: network.key_file,
+            identity: network.identity,
+            log: infinity::Log::new(|line| log::info!("infinity: {line}")),
+            // Lobbies are their hosts' own to list, and the boards are here: nothing to tell the network.
+            ..Config::default()
+        })?;
+        Ok(Arc::new(App { store: Mutex::new(store), network, buckets: Mutex::default(), flood }))
     }
 
     fn allowed(&self, who: &str) -> bool {
@@ -111,7 +98,9 @@ impl App {
     fn who(&self, h: &HeaderMap) -> Result<String, No> {
         let token = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
         let token = token.ok_or(No(StatusCode::UNAUTHORIZED, "TOKEN_REQUIRED"))?;
-        self.keys.check(token, &self.url, ob_infinity::unix_now()).map_err(|why| {
+        self.network.check(token).map(|p| p.name).map_err(|code| {
+            let waits = code == infinity::code::WAIT;
+            let why = if waits { "the network's keys are not here yet" } else { "it is no good here" };
             log::info!("token refused: {why}");
             No(StatusCode::UNAUTHORIZED, "TOKEN_INVALID")
         })
