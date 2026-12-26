@@ -15,8 +15,9 @@ How it works is in [docs/developing/infinity.md](../../docs/developing/infinity.
 4. **Privacy**: `privacy.md` is a draft for the network's privacy text. The owner approves it before records are kept.
 5. **A release** of this fork, made on GitHub by its tag (docs/developing/infinity.md, "Releases"), since the Launcher
    installs a published package with its size and SHA-256.
-6. **The Launcher**: a `data/games/overbright/` entry from `launcher/infinity.json` (fill in what is in capitals, and
-   the size) and `launcher/recomplauncher.json`. The second differs from this repository's own: its setup step is
+6. **The Launcher** reads `infinity.json` at the top of this repository, which every release carries. The files in `launcher/`
+   are for the Launcher from before that: a `data/games/overbright/` entry from `launcher/infinity.json` (fill in what is in
+   capitals, and the size) and `launcher/recomplauncher.json`. The second differs from this repository's own: its setup step is
    `game --set-root`, which checks the player's folder and keeps it in the data folder, Play starts the game itself, and
    `overbright` is the front end behind the caret. It has no settings to translate; `tools/i18n/game_texts.py` writes its
    `en.lang`. It also needs the art (`cover`, `hero`, `logo`, `square`), which is not in this repository. The Launcher

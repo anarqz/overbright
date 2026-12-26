@@ -63,14 +63,17 @@ jobs:
           mkdir "$RUNNER_TEMP/again"
           unzip -q "$top.zip" -d "$RUNNER_TEMP/again"
           diff -r "$RUNNER_TEMP/linux" "$RUNNER_TEMP/again"
-          rm "$tar_gz"
-          sha256sum overbright-*.zip > SHA256SUMS
+          # The tar.gz stays beside it: it is what Overbright's own launcher updates itself with on Linux.
+          sha256sum overbright-*.zip overbright-*.tar.gz > SHA256SUMS
+          cp "$GITHUB_WORKSPACE/infinity.json" .
       - name: Keep the archives
         uses: actions/upload-artifact@v4
         with:
           name: archives
           path: |
             ${{ runner.temp }}/out/overbright-*.zip
+            ${{ runner.temp }}/out/overbright-*.tar.gz
+            ${{ runner.temp }}/out/infinity.json
             ${{ runner.temp }}/out/SHA256SUMS
           if-no-files-found: error
           compression-level: 0
@@ -102,4 +105,4 @@ jobs:
             echo '```'
           } > notes.md
           gh release create "$TAG" --draft --verify-tag --title "Overbright ${TAG#v}" --notes-file notes.md \
-            overbright-*.zip SHA256SUMS
+            overbright-*.zip overbright-*.tar.gz infinity.json SHA256SUMS
