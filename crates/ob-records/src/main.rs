@@ -1,10 +1,10 @@
 //! `ob-records`: the server of docs/developing/infinity.md as a program.
 use ob_records::flood::{Flood, Mode};
-use ob_records::{App, Network, store::Store};
+use ob_records::{App, Network, Options, store::Store};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: ob-records --db FILE --url URL [--bind ADDR:PORT] [--identity URL]
+const USAGE: &str = "usage: ob-records --db FILE --url URL [--also-url URL]... [--bind ADDR:PORT] [--identity URL]
                   [--key-file FILE] [--secret-file FILE]
                   [--meeting ADDR:PORT [--meeting-identity FILE] [--relay]] [--flood off|watch|enforce]
        ob-records export NAME --db FILE     everything kept of a player, as JSON
@@ -13,6 +13,8 @@ const USAGE: &str = "usage: ob-records --db FILE --url URL [--bind ADDR:PORT] [-
 
   --db FILE                the one SQLite file (made if missing)
   --url URL                this server's public address, as the games are told it: players' tokens are for it
+  --also-url URL           another public address of this server, whose tokens are taken too; may be given several times;
+                           also OVERBRIGHT_ALSO_URL=URL,URL (the flag wins)
   --bind ADDR:PORT         where to listen for HTTP, behind your TLS proxy (default 127.0.0.1:7300)
   --identity URL           the Identity Provider whose accounts play here (default: Infinity's)
   --key-file FILE          the server's own key, made if missing (default: infinity.key beside the database); the
@@ -40,6 +42,7 @@ struct Args {
     command: Option<(String, String)>,
     db: Option<PathBuf>,
     url: Option<String>,
+    also: Vec<String>,
     bind: Option<SocketAddr>,
     identity: Option<String>,
     key_file: Option<PathBuf>,
@@ -59,6 +62,7 @@ fn args() -> Args {
             "export" | "delete" | "backup" if a.command.is_none() => a.command = Some((x.clone(), val())),
             "--db" => a.db = Some(val().into()),
             "--url" => a.url = Some(val()),
+            "--also-url" => a.also.push(val()),
             "--bind" => a.bind = Some(val().parse().unwrap_or_else(|_| usage())),
             "--identity" => a.identity = Some(val()),
             "--key-file" => a.key_file = Some(val().into()),
@@ -138,7 +142,13 @@ fn main() {
         key_file: a.key_file.unwrap_or_else(|| db.with_file_name("infinity.key")),
         secret: secret(a.secret_file),
     };
-    let app = App::with_flood(store, &url, network, flood).unwrap_or_else(|e| fail(e));
+    let mut also = a.also;
+    if also.is_empty() {
+        let given = std::env::var("OVERBRIGHT_ALSO_URL").unwrap_or_default();
+        also = given.split(',').map(str::trim).filter(|u| !u.is_empty()).map(Into::into).collect();
+    }
+    let options = Options { also, flood, meeting: meeting.as_ref().map(|m| m.local_addr().port()) };
+    let app = App::with(store, &url, network, options).unwrap_or_else(|e| fail(e));
     let bind = a.bind.unwrap_or(SocketAddr::from(([127, 0, 0, 1], 7300)));
     let l = std::net::TcpListener::bind(bind).unwrap_or_else(|e| fail(format!("{bind}: {e}")));
     log::info!("records of {url} in {}, on http://{bind}", db.display());

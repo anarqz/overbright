@@ -33,10 +33,29 @@ pub struct Network {
     pub secret: String,
 }
 
+/// What else a server may be told of itself.
+pub struct Options {
+    /// Its other public addresses, under which players reach the same server: their passes are taken too.
+    pub also: Vec<String>,
+    /// The flood rule, shared with the meeting server.
+    pub flood: Arc<Flood>,
+    /// The meeting server's UDP port, when it runs beside this one.
+    pub meeting: Option<u16>,
+}
+
+impl Default for Options {
+    /// With the flood rule watching ([`crate::flood::Mode::Watch`]).
+    fn default() -> Options {
+        Options { also: Vec::new(), flood: Flood::new(Default::default()), meeting: None }
+    }
+}
+
 pub struct App {
     store: Mutex<Store>,
-    /// Checks the passes, and keeps the network's keys fresh on a thread of its own.
-    network: Server,
+    /// Check the passes, one for each address, and keep the network's keys fresh on threads of their own. They only say
+    /// who a player is: all that is kept of one, and counted against them, is by their name and the same for all.
+    network: Vec<Server>,
+    meeting: Option<u16>,
     buckets: Mutex<HashMap<String, (f64, Instant)>>,
     flood: Arc<Flood>,
 }
@@ -61,26 +80,46 @@ impl From<rusqlite::Error> for No {
 }
 
 impl App {
-    /// With the flood rule watching ([`crate::flood::Mode::Watch`]). `url`: this server's public address, which the
-    /// passes are made out to. `Err`: why the server cannot run, in plain words.
+    /// `url`: this server's public address, which the passes are made out to. `Err`: why the server cannot run, in plain
+    /// words.
     pub fn new(store: Store, url: &str, network: Network) -> Result<Arc<App>, String> {
-        App::with_flood(store, url, network, Flood::new(Default::default()))
+        App::with(store, url, network, Options::default())
     }
 
-    /// `flood`: the rule, shared with the meeting server.
-    pub fn with_flood(store: Store, url: &str, network: Network, flood: Arc<Flood>) -> Result<Arc<App>, String> {
-        let network = Server::open(Config {
-            secret_key: network.secret,
-            game: ob_infinity::GAME.into(),
-            version: env!("CARGO_PKG_VERSION").into(),
-            address: url.into(),
-            key_file: network.key_file,
-            identity: network.identity,
-            log: infinity::Log::new(|line| log::info!("infinity: {line}")),
-            // Lobbies are their hosts' own to list, and the boards are here: nothing to tell the network.
-            ..Config::default()
-        })?;
-        Ok(Arc::new(App { store: Mutex::new(store), network, buckets: Mutex::default(), flood }))
+    pub fn with(store: Store, url: &str, network: Network, options: Options) -> Result<Arc<App>, String> {
+        let bare = |url: &str| url.trim().trim_end_matches('/').to_string();
+        let mut addresses = vec![bare(url)];
+        for also in options.also.iter().map(|a| bare(a)) {
+            if !addresses.contains(&also) {
+                addresses.push(also);
+            }
+        }
+        let open = |(n, address): (usize, &String)| {
+            // The SDK's server knows one address and keeps its key file to itself, so each has its own. The secret is the
+            // first one's: the others only read passes.
+            let mut key_file = network.key_file.clone().into_os_string();
+            let mut secret_key = network.secret.clone();
+            let mut about = String::new();
+            if n > 0 {
+                key_file.push(format!(".also{n}"));
+                secret_key.clear();
+                about = format!(" ({address})");
+            }
+            Server::open(Config {
+                secret_key,
+                game: ob_infinity::GAME.into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                address: address.clone(),
+                key_file: key_file.into(),
+                identity: network.identity.clone(),
+                log: infinity::Log::new(move |line| log::info!("infinity{about}: {line}")),
+                // Lobbies are their hosts' own to list, and the boards are here: nothing to tell the network.
+                ..Config::default()
+            })
+        };
+        let network = addresses.iter().enumerate().map(open).collect::<Result<_, _>>()?;
+        let Options { flood, meeting, .. } = options;
+        Ok(Arc::new(App { store: Mutex::new(store), network, meeting, buckets: Mutex::default(), flood }))
     }
 
     fn allowed(&self, who: &str) -> bool {
@@ -98,12 +137,16 @@ impl App {
     fn who(&self, h: &HeaderMap) -> Result<String, No> {
         let token = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
         let token = token.ok_or(No(StatusCode::UNAUTHORIZED, "TOKEN_REQUIRED"))?;
-        self.network.check(token).map(|p| p.name).map_err(|code| {
-            let waits = code == infinity::code::WAIT;
-            let why = if waits { "the network's keys are not here yet" } else { "it is no good here" };
-            log::info!("token refused: {why}");
-            No(StatusCode::UNAUTHORIZED, "TOKEN_INVALID")
-        })
+        let mut waits = false;
+        for address in &self.network {
+            match address.check(token) {
+                Ok(p) => return Ok(p.name),
+                Err(code) => waits |= code == infinity::code::WAIT,
+            }
+        }
+        let why = if waits { "the network's keys are not here yet" } else { "it is no good here" };
+        log::info!("token refused: {why}");
+        Err(No(StatusCode::UNAUTHORIZED, "TOKEN_INVALID"))
     }
 
     pub fn router(self: Arc<App>) -> Router {
@@ -112,7 +155,7 @@ impl App {
             .route("/v1/players/{name}", get(player))
             .route("/v1/boards/month", get(month))
             .route("/v1/boards/{mode}/{track}", get(board))
-            .route("/v1/health", get(|| async { Json(json!({"ok": true, "version": env!("CARGO_PKG_VERSION")})) }))
+            .route("/v1/health", get(health))
             .layer(axum::middleware::from_fn_with_state(self.clone(), counted))
             .with_state(self)
     }
@@ -205,6 +248,15 @@ async fn events(State(app): State<Arc<App>>, head: HeaderMap, body: axum::body::
 async fn player(State(app): State<Arc<App>>, Path(name): Path<String>) -> Result<Response, No> {
     let s = with_store(app, move |s| s.stats(&name, ob_infinity::unix_now())).await?;
     s.map(|s| Json(s).into_response()).ok_or(No(StatusCode::NOT_FOUND, "NO_PLAYER"))
+}
+
+/// `meeting`: the UDP port of the meeting server on this machine, when it runs.
+async fn health(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
+    let mut says = json!({"ok": true, "version": env!("CARGO_PKG_VERSION")});
+    if let Some(port) = app.meeting {
+        says["meeting"] = port.into();
+    }
+    Json(says)
 }
 
 fn limit(q: &HashMap<String, String>) -> u32 {

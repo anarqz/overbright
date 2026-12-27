@@ -77,22 +77,27 @@ It listens for HTTP on `127.0.0.1:7300`, behind a TLS proxy of yours. `--url` mu
 `OVERBRIGHT_RECORDS`, because players' passes are addressed to it. The meeting server's UDP port must be open to the
 internet. With `--relay` the traffic of players who cannot reach each other passes through this machine.
 
+A server that moves to another address keeps the players of the old one with `--also-url URL` (several times, or
+`OVERBRIGHT_ALSO_URL` with commas; the flag wins): passes addressed to it are taken too. Whichever a pass is for, it is the
+same player, with one record and one budget. The network must also give passes for both, and the proxy must answer for both.
+
 | Request | Answer |
 |---|---|
 | `POST /v1/events` | Takes a player's events, with their token. An event's id is taken once, so a game may send again. |
 | `GET /v1/players/{name}` | Their record. |
 | `GET /v1/boards/month[?last=1]` | The month's points. |
 | `GET /v1/boards/{mode}/{track}?by=lap\|race\|score&laps=N&reverse=1` | The best on a track. |
-| `GET /v1/health` | Whether it runs. |
+| `GET /v1/health` | Whether it runs, its version, and in `meeting` the UDP port of its meeting server, if that runs. |
 
 Who a player is comes from the [Infinity SDK](https://github.com/InfinityMP/infinity-sdk) (`infinity::server`). A pass is
-checked here, with the network's public keys and nobody asked: its signature, its time, that it is addressed to `--url`,
-and its `game`. One that names no game is good, because the games up to 0.17.0 ask for such passes; one for another game is
+checked here, with the network's public keys and nobody asked: its signature, its time, that it is addressed to `--url`
+or an `--also-url`, and its `game`. One that names no game is good, because the games up to 0.17.0 ask for such passes; one for another game is
 refused. The meeting server and the relay know no accounts: the host of a lobby checks its players itself.
 
 Two files are made beside the database: `infinity.key` (`--key-file`), the server's own key, which only one server at a time
 can use, and `infinity.key.network`, the network's public keys. With the second, a server that starts while the
-network is away knows its players at once.
+network is away knows its players at once. Each `--also-url` has two such files of its own (`infinity.key.also1`, …), whose
+key is of no other use.
 
 **The app's secret is not needed.** The server is in no list and reports no results to another, which is all that a secret
 is for; players' passes are made out to it because its address is the app's records server on the network's site. If it is

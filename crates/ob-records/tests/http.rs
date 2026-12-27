@@ -2,7 +2,7 @@
 use ob_infinity::http::{Http, Method, QUICK};
 use ob_infinity::records::{Ended, test_race};
 use ob_infinity::token::test_issuer::Issuer;
-use ob_records::{App, Network, store::Store};
+use ob_records::{App, Network, Options, store::Store};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -159,6 +159,89 @@ fn the_app_s_secret_is_of_this_app() {
     }
 }
 
+/// A server that players reach under two addresses: whichever a pass is made out to, it is the same player, with one
+/// record and one budget. One for a third address is refused, and without the second address so is the second's.
+#[test]
+fn passes_for_either_address_are_the_same_player_s() {
+    use ob_records::flood::{Flood, Mode};
+    const NEW: &str = "https://records.example.org";
+    const OLD: &str = "https://records.example.net";
+    let (identity, folder) = (identity(), Folder::new("also"));
+    let http = Http::default();
+    let start = |key: &str, also: &[&str], meeting: Option<u16>| {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let network = Network { key_file: folder.0.join(key), ..folder.network(&identity) };
+        let also = also.iter().map(|a| a.to_string()).collect();
+        let options = Options { also, flood: Flood::new(Mode::Enforce), meeting };
+        let app = App::with(Store::memory().unwrap(), NEW, network, options).unwrap();
+        std::thread::spawn(move || ob_records::serve(app, l, std::future::pending()));
+        url
+    };
+    let ask = |method, url: String, who: &str, aud: &str, from: &str, body: Option<&str>| {
+        let auth = format!("Bearer {}", Issuer::new(&identity, 4).sign(who, aud, ob_infinity::unix_now()));
+        let head = [("Authorization", auth.as_str()), ("X-Forwarded-For", from)];
+        http.send(method, &url, &head, body.map(str::as_bytes), QUICK).unwrap()
+    };
+    let post = |url: &str, who: &str, aud: &str, body: &Value| {
+        ask(Method::Post, format!("{url}/v1/events"), who, aud, "198.51.100.1", Some(&body.to_string()))
+    };
+    let none = json!({"version": "0.17.1", "events": []});
+    let ready = |url: &str, aud: &str| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while post(url, "Eve", aud, &none).status != 200 {
+            assert!(Instant::now() < end, "the keys for {aud}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let health = |url: &str| http.send(Method::Get, &format!("{url}/v1/health"), &[], None, QUICK).unwrap().body;
+
+    // Its own address again, also with a slash, is not another one.
+    let url = start("two", &[OLD, NEW, &format!("{NEW}/"), OLD], Some(27021));
+    ready(&url, NEW);
+    ready(&url, OLD);
+    assert!(folder.0.join("two.also1").is_file() && !folder.0.join("two.also2").exists());
+    assert_eq!(post(&url, "Ann", "https://elsewhere.example", &none).status, 401);
+    assert_eq!((&health(&url)["ok"], &health(&url)["meeting"]), (&json!(true), &json!(27021)));
+
+    // One race told under both is counted once, and a second one adds to the same record.
+    let race = |key: &str| {
+        let order = [("Ann", Ended::Finished), ("Bob", Ended::Finished)];
+        json!({"version": "0.17.1", "events": [test_race(Some(key), "Ann", &order)]})
+    };
+    let (first, again) = (race("r7kq-5"), race("r7kq-5"));
+    assert_eq!(post(&url, "Ann", OLD, &first).body["refused"], json!([]));
+    assert_eq!(post(&url, "Ann", NEW, &first).body["refused"], json!([]), "the same event again");
+    assert_eq!(post(&url, "Ann", NEW, &again).body["refused"][0]["why"], "another race", "told once for each player");
+    assert_eq!(post(&url, "ann", NEW, &race("r7kq-6")).body["refused"][0]["why"], Value::Null);
+    let ann = http.send(Method::Get, &format!("{url}/v1/players/Ann"), &[], None, QUICK).unwrap().body;
+    assert_eq!(ann["races"], 2, "{ann}");
+
+    // The budgets are the player's, not the address's: events, and any request.
+    assert!((0..40).any(|_| post(&url, "Cid", OLD, &none).status == 429));
+    assert_eq!(post(&url, "Cid", NEW, &none).status, 429);
+    let month = |who: &str, aud: &str, from: &str| {
+        ask(Method::Get, format!("{url}/v1/boards/month"), who, aud, from, None).status
+    };
+    assert!((0..2000).any(|_| month("Dan", OLD, "198.51.100.2") == 429));
+    let refused = (0..20).filter(|_| month("Dan", NEW, "198.51.100.3") == 429).count();
+    assert!(refused >= 10, "{refused} of 20: the budget grows a little meanwhile");
+    assert_eq!(month("Bob", NEW, "198.51.100.3"), 200);
+
+    // As before without it.
+    let url = start("one", &[], None);
+    ready(&url, NEW);
+    assert_eq!(post(&url, "Ann", OLD, &none).status, 401);
+    assert_eq!(health(&url), json!({"ok": true, "version": env!("CARGO_PKG_VERSION")}));
+    assert!(!folder.0.join("one.also1").exists());
+
+    // Checked as the first one is.
+    let options = Options { also: vec!["records.example.net".into()], ..Options::default() };
+    let network = Network { key_file: folder.0.join("bad"), ..folder.network(&identity) };
+    let why = App::with(Store::memory().unwrap(), NEW, network, options).err().unwrap();
+    assert!(why.contains("records.example.net") && why.contains("is not a server's address"), "{why}");
+}
+
 #[test]
 fn every_request_counts_against_the_address_its_proxy_names() {
     use ob_records::flood::{Flood, Mode};
@@ -166,7 +249,8 @@ fn every_request_counts_against_the_address_its_proxy_names() {
     let url = format!("http://{}", l.local_addr().unwrap());
     let folder = Folder::new("flood");
     let network = folder.network("http://127.0.0.1:9");
-    let app = App::with_flood(Store::memory().unwrap(), &url, network, Flood::new(Mode::Enforce)).unwrap();
+    let options = Options { flood: Flood::new(Mode::Enforce), ..Options::default() };
+    let app = App::with(Store::memory().unwrap(), &url, network, options).unwrap();
     std::thread::spawn(move || ob_records::serve(app, l, std::future::pending()));
     let http = Http::default();
     let get = |from: &str| {
