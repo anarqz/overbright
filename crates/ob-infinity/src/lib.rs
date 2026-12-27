@@ -8,6 +8,8 @@
 //! - checks the identity token a joiner brings, so a name in a lobby is that player's own ([`token`]);
 //! - tells the records server of the races and lobby visits ([`records`]).
 //!
+//! Where the game's own servers are is Beholder's list to say (`servers.rs`): no address of one is in the game.
+//!
 //! [`service::Service`] runs all of it on threads of its own: the game reads a [`service::Snapshot`] and sends commands,
 //! and never waits on a socket.
 //!
@@ -16,6 +18,7 @@ pub mod beholder;
 pub mod http;
 pub mod identity;
 pub mod records;
+mod servers;
 pub mod service;
 pub mod token;
 
@@ -27,10 +30,6 @@ pub const APP: &str = "app_overbright_a44d2feab7cb9b4de883f954";
 
 /// The network's own addresses, as the Infinity SDK has them.
 pub use infinity::{BEHOLDER, IDENTITY, canonical};
-/// This game's records server on Infinity (`crates/ob-records`): the address players' tokens for it are made for.
-pub const RECORDS: &str = "https://overbright.infinitymp.dev";
-/// This game's meeting server and relay on Infinity (UDP).
-pub const MEETING: &str = "overbright.infinitymp.dev:27021";
 
 /// Older releases whose lobbies this one can join: the same way to play and to talk to each other. To be emptied when a
 /// release changes either.

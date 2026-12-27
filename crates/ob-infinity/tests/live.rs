@@ -50,7 +50,14 @@ fn the_services_themselves() {
     let t = post("/presence", None, json!({"name": "Ann", "pin": ann_pin}));
     post("/friends", Some(&format!("Bearer {}", t["token"].as_str().unwrap())), json!({"name": "Bob"}));
 
-    let cfg = Config { identity, beholder, version: "0.12.0".into(), records: Some(records), records_file: None };
+    let cfg = Config {
+        identity,
+        beholder,
+        version: "0.12.0".into(),
+        records: Some(records),
+        record: true,
+        records_file: None,
+    };
     let start = |name: &str, pin: &str| {
         let s = Service::start_as(&cfg, name, pin).unwrap();
         until("online", || s.snapshot().status == Status::Online);

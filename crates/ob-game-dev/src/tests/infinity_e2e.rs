@@ -2,7 +2,10 @@
 //! real signatures) and a real meeting server. One player makes a public lobby from the menus, the other finds it in the
 //! list and joins; a stranger without the sign-in is turned away; the lobby outlives its maker.
 use super::*;
-use crate::infinity::{Infinity, Page, Row, config::Config};
+use crate::infinity::{
+    Infinity, Page, Row,
+    config::{Config, Meeting},
+};
 use ob_infinity::service::{self, Service, Status};
 use ob_infinity::token::test_issuer::Issuer;
 use ob_online::net::{Link, Net, OnlineConfig, Role};
@@ -23,6 +26,8 @@ struct Kept {
     slow_passes: bool,
     /// This player's sign-in is refused.
     refused: Option<String>,
+    /// The records server the list names. `None`: the list has no such key.
+    records: Option<String>,
 }
 
 fn answer(url: &str, kept: &Mutex<Kept>, line: &str, who: &str, body: &Value) -> (u16, Value) {
@@ -62,7 +67,13 @@ fn answer(url: &str, kept: &Mutex<Kept>, line: &str, who: &str, body: &Value) ->
             k.listings.retain(|l| Some(l.0.as_str()) != body["publicKey"].as_str());
             (204, Value::Null)
         }
-        "GET /v2/overbright/listings" => (200, json!({"items": k.listings.iter().map(|l| &l.1).collect::<Vec<_>>()})),
+        "GET /v2/overbright/listings" => {
+            let mut list = json!({"items": k.listings.iter().map(|l| &l.1).collect::<Vec<_>>()});
+            if let Some(at) = &k.records {
+                list["records"] = json!(at);
+            }
+            (200, list)
+        }
         _ => (204, Value::Null),
     }
 }
@@ -117,9 +128,9 @@ fn made_up_infinity() -> (String, Arc<Mutex<Kept>>) {
     (url, kept)
 }
 
-/// A real records server over the file `db`, trusting the made-up service.
+/// A real records server over the file `db`, trusting the made-up service, that says `meeting` is its meeting server.
 /// It stops when the sender goes; the receiver says when its file is closed.
-fn records_server(identity: &str, db: &std::path::Path) -> (String, Sender<()>, Receiver<()>) {
+fn records_server(identity: &str, db: &std::path::Path, meeting: SocketAddr) -> (String, Sender<()>, Receiver<()>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
     let network = ob_records::Network {
@@ -127,7 +138,8 @@ fn records_server(identity: &str, db: &std::path::Path) -> (String, Sender<()>, 
         key_file: db.with_extension("key"),
         secret: String::new(),
     };
-    let app = ob_records::App::new(ob_records::store::Store::open(db).unwrap(), &url, network).unwrap();
+    let options = ob_records::Options { meeting: Some(meeting.port()), ..Default::default() };
+    let app = ob_records::App::with(ob_records::store::Store::open(db).unwrap(), &url, network, options).unwrap();
     let ((stop, stopped), (closed, done)) = (channel::<()>(), channel());
     std::thread::spawn(move || {
         let waker = Arc::new(Mutex::new((false, None::<std::task::Waker>)));
@@ -166,14 +178,24 @@ fn game_with(name: &str, url: &str, meeting: SocketAddr, records: Option<&str>) 
 
 /// `at`: the Identity Provider and Beholder.
 fn game_on(name: &str, pin: &str, at: [&str; 2], meeting: SocketAddr, records: Option<&str>) -> Game {
+    game_told(name, pin, at, Meeting::At(meeting.to_string()), records, records.is_some())
+}
+
+/// As a player's game: it is told of no server, and finds them by the list.
+fn game_listed(name: &str, url: &str) -> Game {
+    game_told(name, "123456", [url, url], Meeting::Listed, None, true)
+}
+
+fn game_told(name: &str, pin: &str, at: [&str; 2], meeting: Meeting, records: Option<&str>, record: bool) -> Game {
     let mut game = Game::new().unwrap();
     game.profile = None;
     let cfg = Config {
         identity: at[0].into(),
         beholder: at[1].into(),
-        meeting: Some(meeting.to_string()),
+        meeting,
         relay: true,
         records: records.map(Into::into),
+        record,
         home: home_of(name),
     };
     let ask = service::Config {
@@ -181,6 +203,7 @@ fn game_on(name: &str, pin: &str, at: [&str; 2], meeting: SocketAddr, records: O
         beholder: at[1].into(),
         version: ob_core::build_info::VERSION.into(),
         records: cfg.records.clone(),
+        record,
         records_file: Some(cfg.home.join("records.json")),
     };
     let service = Service::start_as(&ask, name, pin).unwrap();
@@ -544,17 +567,30 @@ fn another_account_is_noticed_while_joining_and_when_it_is_refused() {
     }
 }
 
-/// A race between two signed-in games, from the pick to both records and the one database.
+/// A race between two signed-in games, from the pick to both records and the one database. The games are told of no server:
+/// until the list names one, nothing is met or read, and the player is told so.
 #[test]
 #[cfg_attr(not(ob_game), ignore = "needs NFSU2_ROOT (the player's own game files)")]
 fn a_race_in_a_lobby_is_recorded() {
     let _one = one_at_a_time();
     let db = std::env::temp_dir().join(format!("ob-infinity-{}.db", std::process::id()));
-    let (url, _kept) = made_up_infinity();
-    let (records, stop, closed) = records_server(&url, &db);
+    let (url, kept) = made_up_infinity();
     let rv = ob_server::Rendezvous::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).start().unwrap();
-    let mut ann = game_with("Ann", &url, rv.local_addr(), Some(&records));
-    let mut bob = game_with("Bob", &url, rv.local_addr(), Some(&records));
+    let (records, stop, closed) = records_server(&url, &db, rv.local_addr());
+    let mut ann = game_listed("Ann", &url);
+    let mut bob = game_listed("Bob", &url);
+    let says = |g: &Game, t: &str| g.infinity.as_ref().unwrap().rows.iter().any(|r| r.0.contains(t));
+    ann.act(Action::Online, MenuKind::Main).unwrap();
+    pump(&mut [&mut ann], "Ann online", |g| find(g[0], |r| *r == Row::Create { public: true }).is_some());
+    choose(&mut ann, |r| *r == Row::Go(Page::Record));
+    pump(&mut [&mut ann], "no page yet", |g| says(g[0], "Records cannot be found yet: your races are kept"));
+    back(&mut ann);
+    choose(&mut ann, |r| *r == Row::Create { public: true });
+    pump(&mut [&mut ann], "no lobby yet", |g| shown(g[0]).contains("Infinity does not say where they meet"));
+    ann.infinity_end();
+    // The list names it; a new start asks at once.
+    kept.lock().unwrap().records = Some(records);
+    let mut ann = game_listed("Ann", &url);
     use crate::online_race::Stage;
     let track = race_together(&mut ann, &mut bob);
     let setup = ann.online_play.setup.unwrap();
@@ -591,7 +627,6 @@ fn a_race_in_a_lobby_is_recorded() {
     assert!(best.is_empty(), "{best:?}");
     ann.act(Action::Infinity, MenuKind::ExplorePause).unwrap();
     choose(&mut ann, |r| *r == Row::Go(Page::Record));
-    let says = |g: &Game, t: &str| g.infinity.as_ref().unwrap().rows.iter().any(|r| r.0.contains(t));
     pump(&mut [&mut ann, &mut bob], "the page", |g| says(g[0], "Sprint: 1 won, 0 lost"));
     assert!(says(&ann, "Place 1 this month\t1 pts"), "{}", shown(&ann));
     // The stay is told when the lobby is left.
@@ -633,8 +668,8 @@ fn a_lobby_is_a_game_room_with_chat_and_races() {
     let _one = one_at_a_time();
     let db = std::env::temp_dir().join(format!("ob-infinity-room-{}.db", std::process::id()));
     let (url, kept) = made_up_infinity();
-    let (records, stop, closed) = records_server(&url, &db);
     let rv = ob_server::Rendezvous::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).start().unwrap();
+    let (records, stop, closed) = records_server(&url, &db, rv.local_addr());
     let mut ann = game_with("Ann", &url, rv.local_addr(), Some(&records));
     let mut bob = game_with("Bob", &url, rv.local_addr(), Some(&records));
     let in_room = |g: &Game| matches!(g.mode, Mode::Menu(Menu::LanRoom(_)));
@@ -922,6 +957,7 @@ fn a_lobby_with_another_release() {
             beholder,
             version: var("OB_LIVE_VERSION"),
             records: Some(records),
+            record: true,
             records_file: None,
         };
         game.infinity.as_mut().unwrap().service = Some(Service::start_as(&ask, name, pin).unwrap());

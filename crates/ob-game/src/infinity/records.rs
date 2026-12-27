@@ -97,7 +97,7 @@ fn standing(l: &ResultLine) -> Standing {
 
 impl Game {
     fn infinity_records(&self) -> bool {
-        self.infinity.as_ref().is_some_and(|i| i.cfg.records.is_some() && i.service.is_some())
+        self.infinity.as_ref().is_some_and(|i| i.cfg.record && i.service.is_some())
     }
 
     /// An online race as every racer's game names it.

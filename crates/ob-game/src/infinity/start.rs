@@ -1,6 +1,6 @@
 //! Making or joining a lobby, on a thread of its own: the name, the keys, the meeting server and the token are all
 //! asked over the network, and the game goes on drawing meanwhile.
-use super::config::Config;
+use super::config::{Config, Meeting};
 use ob_infinity::service::{Papers, Who};
 use ob_infinity::token::{Keyring, audience};
 use ob_online::net::{DEFAULT_PORT, Net, OnlineConfig, Pass, Role};
@@ -46,9 +46,11 @@ pub(super) fn begin(
 }
 
 /// The meeting server's address. IPv4 first: that is what most players' routers can be punched through on.
-fn meeting(cfg: &Config) -> Result<SocketAddr, String> {
-    let Some(host) = &cfg.meeting else {
-        return Err("Lobbies are not available yet: this game was not told of a meeting server.".into());
+fn meeting(cfg: &Config, listed: impl FnOnce() -> Result<String, String>) -> Result<SocketAddr, String> {
+    let host = &match &cfg.meeting {
+        Meeting::Off => return Err("Lobbies are not available: this game was started without a meeting server.".into()),
+        Meeting::At(host) => host.clone(),
+        Meeting::Listed => listed()?,
     };
     let found: Vec<SocketAddr> = host
         .to_socket_addrs()
@@ -103,7 +105,7 @@ fn connect(
     code: Option<&str>,
     name: String,
 ) -> Result<(Net, Receiver<Feed>), String> {
-    let rendezvous = meeting(cfg)?;
+    let rendezvous = meeting(cfg, || papers.meeting())?;
     let role = match code {
         Some(c) => {
             Role::Join(ob_net::JoinTarget::parse(c).map_err(|e| format!("That lobby's code cannot be read: {e}."))?)
@@ -166,13 +168,18 @@ mod tests {
         let cfg = Config {
             identity: String::new(),
             beholder: String::new(),
-            meeting: None,
+            meeting: Meeting::Off,
             relay: true,
             records: None,
+            record: false,
             home: Default::default(),
         };
-        assert!(meeting(&cfg).unwrap_err().contains("not available"));
-        let cfg = Config { meeting: Some("127.0.0.1:5".into()), ..cfg };
-        assert_eq!(meeting(&cfg).unwrap(), "127.0.0.1:5".parse().unwrap());
+        let nobody = || -> Result<String, String> { panic!("not asked") };
+        assert!(meeting(&cfg, nobody).unwrap_err().contains("not available"));
+        let cfg = Config { meeting: Meeting::At("127.0.0.1:5".into()), ..cfg };
+        assert_eq!(meeting(&cfg, nobody).unwrap(), "127.0.0.1:5".parse().unwrap());
+        let cfg = Config { meeting: Meeting::Listed, ..cfg };
+        assert_eq!(meeting(&cfg, || Ok("127.0.0.1:6".into())).unwrap(), "127.0.0.1:6".parse().unwrap());
+        assert_eq!(meeting(&cfg, || Err("not known".into())).unwrap_err(), "not known");
     }
 }

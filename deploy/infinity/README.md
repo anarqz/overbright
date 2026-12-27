@@ -23,6 +23,12 @@ How it works is in [docs/developing/infinity.md](../../docs/developing/infinity.
    `en.lang`. It also needs the art (`cover`, `hero`, `logo`, `square`), which is not in this repository. The Launcher
    refuses the entry until size and SHA-256 are real. The Launcher's own session makes the commit there.
 
-The server's address is `overbright.infinitymp.dev` (HTTPS, and UDP 27021), built into the game
-(`crates/ob-infinity/src/lib.rs`): `--url` is `https://overbright.infinitymp.dev`. Step 3 must come before 6: without
-the meeting server the game can make no lobbies.
+The server's address is `overbright.infinitymp.dev` (HTTPS, and UDP 27021): `--url` is `https://overbright.infinitymp.dev`.
+It is built into the releases up to 0.17.1. Later ones have no address in them and find the server through the network
+(docs/developing/infinity.md, "Where the servers are"). Before one of those goes out, two things must be live, or it can make no
+lobbies and shows no record:
+
+- Beholder's list of the game names the server in `records`;
+- the server is an `ob-records` that tells `meeting` in `GET /v1/health`, started with `--meeting`.
+
+Step 3 must come before 6: without the meeting server the game can make no lobbies.

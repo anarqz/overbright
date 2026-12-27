@@ -89,5 +89,7 @@ host's game doubts is kept but stands on no board.
 | The game says | What to do |
 |---|---|
 | That you are not signed in | Sign in to Infinity in the Launcher, then come back to the menu. |
-| That there is no meeting server | It was turned off for this start (`OVERBRIGHT_ONLINE_RENDEZVOUS`), so lobbies cannot be made or joined. |
+| That Infinity does not say where lobbies meet, or that the meeting server cannot be found | The game asks Infinity where its servers are, and had no answer. Try again in a minute. |
+| That records cannot be found yet | The same. Your races are kept on your computer and sent later. |
+| That it was started without a meeting server | It was turned off for this start (`OVERBRIGHT_ONLINE_RENDEZVOUS`), so lobbies cannot be made or joined. |
 | That it could not connect | The host may have just left. Look again. If it happens with every lobby, your network may block UDP. |

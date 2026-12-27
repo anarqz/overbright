@@ -36,16 +36,27 @@ fn room_code(said: &str) -> Option<String> {
 pub struct Config {
     pub identity: String,
     pub beholder: String,
-    /// The meeting server as `HOST:PORT` (`OVERBRIGHT_ONLINE_RENDEZVOUS`, `off` for none), else Infinity's. Without one
-    /// lobbies cannot be made or joined.
-    pub meeting: Option<String>,
+    /// Where lobbies are met (`OVERBRIGHT_ONLINE_RENDEZVOUS`).
+    pub meeting: Meeting,
     /// The meeting server's relay may be used (`OVERBRIGHT_ONLINE_RELAY`).
     pub relay: bool,
-    /// The records server's address (`INFINITY_RECORDS`, else `OVERBRIGHT_RECORDS`; the second as `off`: none), else
-    /// Infinity's. Without it nothing about the player's races leaves this computer.
+    /// The records server's address, when one was typed (`INFINITY_RECORDS`, else `OVERBRIGHT_RECORDS`). `None`:
+    /// Beholder's list says where it is.
     pub records: Option<String>,
+    /// Whether the player's races are recorded. `OVERBRIGHT_RECORDS=off`: nothing about them leaves this computer.
+    pub record: bool,
     /// Where a hosted lobby's key and code are kept, and the records the server has not taken yet.
     pub home: std::path::PathBuf,
+}
+
+/// The meeting server, without which lobbies cannot be made or joined.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Meeting {
+    Off,
+    /// `HOST:PORT`, typed.
+    At(String),
+    /// The records server's machine has it, and says at which port.
+    Listed,
 }
 
 impl Config {
@@ -65,22 +76,26 @@ impl Config {
             return None;
         }
         let identity = get(IDENTITY).unwrap_or_else(|| ob_infinity::IDENTITY.into());
-        // Infinity's own servers go with Infinity's accounts: another network (a test's) names its own or has none.
-        let ours = ob_infinity::canonical(&identity) == ob_infinity::canonical(ob_infinity::IDENTITY);
-        let server = |var: &str, default: &str| match get(var) {
-            Some(v) if v == "off" || v == "0" => None,
-            Some(v) => Some(v),
-            None => ours.then(|| default.to_string()),
-        };
+        let beholder = get(BEHOLDER).or_else(|| get(OWN_BEHOLDER)).unwrap_or_else(|| ob_infinity::BEHOLDER.into());
+        let own_records = get(OWN_RECORDS);
+        let off = |v: &str| v == "off" || v == "0";
+        // Whoever wants nothing recorded: the Launcher's address does not change that.
+        let unrecorded = own_records.as_deref().is_some_and(off);
+        let records = get(RECORDS).or(own_records.filter(|v| !off(v)));
+        // Infinity's servers go with Infinity's accounts: another network (a test's) has a list of its own or names them.
+        let is = |a: &str, b: &str| ob_infinity::canonical(a) == ob_infinity::canonical(b);
+        let found = records.is_some() || is(&identity, ob_infinity::IDENTITY) || !is(&beholder, ob_infinity::BEHOLDER);
         Some(Config {
-            beholder: get(BEHOLDER).or_else(|| get(OWN_BEHOLDER)).unwrap_or_else(|| ob_infinity::BEHOLDER.into()),
-            meeting: server(ob_online::net::env::RENDEZVOUS, ob_infinity::MEETING),
-            relay: !matches!(get(ob_online::net::env::RELAY).as_deref(), Some("off" | "0")),
-            records: match get(OWN_RECORDS) {
-                // Whoever wants nothing recorded: the Launcher's address does not change that.
-                Some(v) if v == "off" || v == "0" => None,
-                own => get(RECORDS).or(own).or_else(|| ours.then(|| ob_infinity::RECORDS.into())),
+            beholder,
+            meeting: match get(ob_online::net::env::RENDEZVOUS) {
+                Some(v) if off(&v) => Meeting::Off,
+                Some(v) => Meeting::At(v),
+                None if found => Meeting::Listed,
+                None => Meeting::Off,
             },
+            relay: !matches!(get(ob_online::net::env::RELAY).as_deref(), Some("off" | "0")),
+            records,
+            record: found && !unrecorded,
             home: ob_core::platform::dirs::app().join("infinity"),
             identity,
         })
@@ -112,11 +127,11 @@ mod tests {
         assert_eq!(with(&[(LAUNCHER, "1"), (SWITCH, "0")]), None);
         let c = with(&[(LAUNCHER, "1")]).unwrap();
         assert_eq!((c.identity.as_str(), c.beholder.as_str()), (ob_infinity::IDENTITY, ob_infinity::BEHOLDER));
-        assert_eq!(
-            (c.meeting.as_deref(), c.records.as_deref()),
-            (Some(ob_infinity::MEETING), Some(ob_infinity::RECORDS))
-        );
-        assert!(c.relay);
+        // No server's address is the game's own: the list has them.
+        assert_eq!((&c.meeting, &c.records), (&Meeting::Listed, &None));
+        assert!(c.record && c.relay);
+        let c = with(&[(LAUNCHER, "1"), (OWN_RECORDS, "off")]).unwrap();
+        assert!(!c.record && c.meeting == Meeting::Listed, "unrecorded, and lobbies as ever");
         let c = with(&[
             (LAUNCHER, "1"),
             (OWN_RECORDS, "off"),
@@ -124,7 +139,7 @@ mod tests {
             (ob_online::net::env::RENDEZVOUS, "off"),
         ])
         .unwrap();
-        assert!(c.meeting.is_none() && c.records.is_none());
+        assert!(c.meeting == Meeting::Off && !c.record);
         // The Launcher's network is one: its addresses win over the game's own names for them.
         let own = [(OWN_BEHOLDER, "https://b.example"), (OWN_RECORDS, "https://r.example")];
         let c = with(&[&[(LAUNCHER, "1")][..], &own].concat()).unwrap();
@@ -137,6 +152,10 @@ mod tests {
         );
         let c = with(&[&[(LAUNCHER, "1"), (IDENTITY, "https://id.example")][..], &theirs].concat()).unwrap();
         assert_eq!(c.records.as_deref(), Some("https://records.example"), "another network with its own");
+        assert!(c.record);
+        let c =
+            with(&[(LAUNCHER, "1"), (IDENTITY, "http://127.0.0.1:7999"), (BEHOLDER, "http://127.0.0.1:7190")]).unwrap();
+        assert!(c.record && c.meeting == Meeting::Listed, "or with a list of its own");
         let c = with(&[
             (SWITCH, "1"),
             (IDENTITY, "http://127.0.0.1:7999"),
@@ -145,7 +164,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(c.identity, "http://127.0.0.1:7999");
-        assert_eq!((c.meeting.as_deref(), c.relay), (Some("meet.example:27021"), false));
-        assert_eq!(c.records, None, "another network's players are not sent to Infinity's records");
+        assert_eq!((c.meeting, c.relay), (Meeting::At("meet.example:27021".into()), false));
+        assert!(!c.record, "another network's players are not sent to Infinity's records");
     }
 }

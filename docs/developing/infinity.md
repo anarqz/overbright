@@ -7,7 +7,7 @@ upstream's changes into it, or runs its server.
 
 | Part | What it holds |
 |---|---|
-| `crates/ob-infinity` | The services' client, without the game: Beholder's list, friends and invitations, the queue of records. The Launcher's account, the sign-in, the passes and their check are the [Infinity SDK](https://github.com/InfinityMP/infinity-sdk)'s (the crate `infinity`, at the commit `Cargo.toml` names). `service.rs` runs it on its own threads; the game reads a `Snapshot`. |
+| `crates/ob-infinity` | The services' client, without the game: Beholder's list, friends and invitations, the queue of records, where the servers are (`servers.rs`). The Launcher's account, the sign-in, the passes and their check are the [Infinity SDK](https://github.com/InfinityMP/infinity-sdk)'s (the crate `infinity`, at the commit `Cargo.toml` names). `service.rs` runs it on its own threads; the game reads a `Snapshot`. |
 | `crates/ob-game/src/infinity/` | The game's side: `config.rs` (environment), `start.rs` (making and joining lobbies, who is let in), `flow.rs` (menus), `room.rs` (the lobby's Game Room: upstream's `menus::lan_room`, led back to our menu), `join.rs` (a lobby chosen in the Launcher), `records.rs` (what is told of a race). |
 | `crates/ob-menus/.../screens/server_list.rs` | The list, in the original's LAN screen. |
 | `crates/ob-records` | The server: records, and optionally the meeting server and relay. |
@@ -28,19 +28,42 @@ The protocol's version is upstream's. The hello's build string may be longer tha
 | `OVERBRIGHT_INFINITY` | `1` turns it on without the Launcher (development), `0` off. |
 | `INFINITY_IDENTITY` | The Identity Provider, if not Infinity's. |
 | `INFINITY_BEHOLDER` | Beholder, if not Infinity's. Without it, `OVERBRIGHT_BEHOLDER`. |
-| `OVERBRIGHT_ONLINE_RENDEZVOUS` | The meeting server, `HOST:PORT`, if not Infinity's (`overbright.infinitymp.dev:27021`). `off`: none, so lobbies cannot be made or joined. |
+| `OVERBRIGHT_ONLINE_RENDEZVOUS` | The meeting server, `HOST:PORT`, instead of the one the records server names. `off`: none, so lobbies cannot be made or joined. |
 | `OVERBRIGHT_ONLINE_RELAY` | `off`: never use the meeting server's relay. |
-| `INFINITY_RECORDS` | The records server's URL, if not Infinity's (`https://overbright.infinitymp.dev`). Without it, `OVERBRIGHT_RECORDS`. |
-| `OVERBRIGHT_RECORDS=off` | No records server, whatever the Launcher says, so nothing about races leaves the computer. |
+| `INFINITY_RECORDS` | The records server's URL, instead of the one in Beholder's list, for trying one. Without it, `OVERBRIGHT_RECORDS`. |
+| `OVERBRIGHT_RECORDS=off` | Nothing is recorded, whatever the Launcher and the list say, so nothing about races leaves the computer. |
 | `OVERBRIGHT_INFINITY_JOIN` | The room code of a public lobby (`meta.code` of its listing) to go to once the main menu is up. The game looks it up in the public list first, and says so if it is gone, full or of another version. |
 
-With another Identity Provider the meeting server and the records server have no default: Infinity's servers go with Infinity's accounts.
+With another Identity Provider and Infinity's Beholder nothing is recorded and no lobby can be made unless a server is named here:
+the servers in Infinity's list go with Infinity's accounts.
 
 The Launcher sets the game up with `game --set-root <folder>`, its data folder in `NFSU2_DATA_DIR`. With
 `RECOMPLAUNCHER` set that command also says `progress 1 ...`, or `wrong-input game <reason>` for a folder that is not the
 game's. `overbright` started from the Launcher gets the same data folder as `RECOMPLAUNCHER_DATA`, and with
 `INFINITY_LAUNCHER=1` it does not look for new versions: it knows upstream's releases only, and the Launcher updates the
 game.
+
+## Where the servers are
+
+No address of a game server is in the code, the settings or a release, so that a server can move without a new one:
+
+1. Beholder's list of the game (`GET /v2/overbright/listings`) names the records server in `records`. It is set on the page of
+   the game's app on the network's site.
+2. That server's `GET /v1/health` tells the UDP port of the meeting server in `meeting`: it runs on the same machine, under the
+   same name.
+
+| `records` in the list | What the game does |
+|---|---|
+| An address (`https://host[:port]`) | It is used. The list is asked again after 10 minutes, and the address stays until the list names another. |
+| `""` | The game has no records server. Races wait in the file all the same, and the list is asked again after a minute. |
+| No such key, or no answer | Not known. Races wait in the file, and the list is asked again after 5 seconds, then less often, up to a minute. |
+
+The list is asked only when an address is needed. While there is none, *Your record* says so, and so does whoever tries to
+make or join a lobby. The file of waiting races (`infinity/records.json` in the data folder) names no server: what an older
+release left in it goes to the server in the list.
+
+`scripts/release/addresses.py` refuses a release that has a game server's address in any of its files. There is one exception for
+now, `rooms.records` in `infinity.json`: the Launchers up to 0.2.1 know the records server from there only.
 
 ## How a lobby works
 
@@ -73,9 +96,10 @@ cargo build --release -p ob-records
 ob-records --db records.db --url https://records.example --meeting 0.0.0.0:27021 --meeting-identity meeting.id --relay
 ```
 
-It listens for HTTP on `127.0.0.1:7300`, behind a TLS proxy of yours. `--url` must be the address the games are given in
-`OVERBRIGHT_RECORDS`, because players' passes are addressed to it. The meeting server's UDP port must be open to the
-internet. With `--relay` the traffic of players who cannot reach each other passes through this machine.
+It listens for HTTP on `127.0.0.1:7300`, behind a TLS proxy of yours. `--url` must be the address Beholder's list
+gives the games, because players' passes are addressed to it. The meeting server's UDP port must be open to the internet, and
+the name in `--url` must lead to this machine for UDP too: the games look for the meeting server there. With
+`--relay` the traffic of players who cannot reach each other passes through this machine.
 
 A server that moves to another address keeps the players of the old one with `--also-url URL` (several times, or
 `OVERBRIGHT_ALSO_URL` with commas; the flag wins): passes addressed to it are taken too. Whichever a pass is for, it is the

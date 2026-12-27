@@ -5,6 +5,7 @@ use crate::beholder::{Beholder, Hosted, Lobby};
 use crate::http::{Http, Method, QUICK, segment};
 use crate::identity::{Session, Trouble, words};
 use crate::records::{self, Event, Stats, What};
+use crate::servers::{Missing, Servers};
 use crate::token::{Keyring, code_of, code_shaped};
 use crate::{GAME, clean, unix_now};
 use serde_json::{Value, json};
@@ -31,8 +32,10 @@ pub struct Config {
     pub beholder: String,
     /// The game's version (lobbies of another one cannot be joined).
     pub version: String,
-    /// The records server (`None`: nothing is recorded), and the file that keeps what it has not taken yet.
+    /// The records server somebody named for this run. `None`: Beholder's list says where it is.
     pub records: Option<String>,
+    /// Whether the player's races are recorded, and the file that keeps what the server has not taken yet.
+    pub record: bool,
     pub records_file: Option<std::path::PathBuf>,
 }
 
@@ -85,7 +88,7 @@ pub struct Snapshot {
     pub lobbies_at: u64,
     /// This game's own lobby on the list: `None` not announced, else whether it worked.
     pub listed: Option<Result<(), String>>,
-    /// A records server is set.
+    /// The player's races are recorded.
     pub records: bool,
     /// This player's record as last asked for.
     pub stats: Option<Result<Stats, String>>,
@@ -131,6 +134,7 @@ struct Wanted {
 
 struct Shared {
     session: Session,
+    servers: Arc<Servers>,
     keys: Keyring,
     seen: Mutex<Snapshot>,
     /// Held from the reading of the Launcher's account to its note in `seen`, so that an older reading is never the last.
@@ -202,7 +206,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct Service {
     shared: Arc<Shared>,
     jobs: Option<Sender<Job>>,
-    /// To the records' thread, when there is a records server.
+    /// To the records' thread, when races are recorded.
     records: Option<Sender<(String, Event)>>,
     /// Closed when the last messages (withdrawn, offline) are out.
     done: Receiver<()>,
@@ -235,6 +239,10 @@ impl Papers {
     /// A token for the lobby with this room part. Waits for the network.
     pub fn token(&self, room_part: &str) -> Result<String, String> {
         self.0.session.token_for_lobby(&crate::token::audience(room_part)).map_err(|t| words(&t))
+    }
+    /// The network's meeting server as `HOST:PORT`, or why there is none. Waits for the network.
+    pub fn meeting(&self) -> Result<String, String> {
+        self.0.servers.meeting()
     }
     /// The keys, fetched first when there are none. Waits for the network.
     pub fn keys(&self) -> Result<Keyring, String> {
@@ -275,8 +283,10 @@ impl Service {
 
     fn start_with(cfg: &Config, http: Http, session: Session) -> Result<Service, String> {
         let beholder = Beholder::new(http.clone(), &cfg.beholder, &cfg.version)?;
+        let servers = Arc::new(Servers::new(http.clone(), &cfg.beholder, cfg.records.as_deref()));
         let shared = Arc::new(Shared {
             session,
+            servers: servers.clone(),
             keys: Keyring::new(&cfg.identity),
             seen: Mutex::default(),
             looking: Mutex::default(),
@@ -286,9 +296,9 @@ impl Service {
             stop: AtomicBool::new(false),
         });
         let mut records = None;
-        if let Some(url) = &cfg.records {
+        if cfg.record {
             let (tx, rx) = channel();
-            let mut out = records::Sender::new(http.clone(), url, &cfg.version, cfg.records_file.clone());
+            let mut out = records::Sender::new(http.clone(), servers, &cfg.version, cfg.records_file.clone());
             let s = shared.clone();
             let run = move || {
                 while !s.stopping() {
@@ -310,7 +320,6 @@ impl Service {
             records = Some(tx);
             lock(&shared.seen).records = true;
         }
-        let records_url = cfg.records.clone().map(|u| u.trim().trim_end_matches('/').to_string());
         let (jobs, rx) = channel();
         let (end, done) = channel();
         let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
@@ -322,17 +331,8 @@ impl Service {
         spawn(
             "infinity",
             Box::new(move || {
-                let records = records_url.map(|u| (http, u));
-                Work {
-                    shared: &s,
-                    beholder,
-                    records,
-                    announced: None,
-                    activity: None,
-                    invites_at: None,
-                    keys_at: None,
-                }
-                .run(&rx);
+                Work { shared: &s, beholder, http, announced: None, activity: None, invites_at: None, keys_at: None }
+                    .run(&rx);
                 drop(end);
             }),
         )?;
@@ -470,7 +470,7 @@ fn read_invite(hex: &str) -> Option<String> {
 struct Work<'a> {
     shared: &'a Shared,
     beholder: Beholder,
-    records: Option<(Http, String)>,
+    http: Http,
     /// What was announced last, and when (also a try that failed).
     announced: Option<(Hosted, Instant)>,
     /// What friends were told, in which session, and when.
@@ -518,9 +518,19 @@ impl Work<'_> {
                 });
             }
             Job::Stats => {
-                let name = lock(&s.seen).name.clone();
-                let (Some((http, url)), Some(name)) = (&self.records, name) else { return };
-                let r = http.send(Method::Get, &format!("{url}/v1/players/{}", segment(&name)), &[], None, QUICK);
+                let seen = lock(&s.seen).clone();
+                let Some(name) = seen.name.filter(|_| seen.records) else { return };
+                let url = match s.servers.records() {
+                    Ok(url) => url,
+                    Err(why) => {
+                        let words = match why {
+                            Missing::NotKnown => "Records cannot be found yet: your races are kept",
+                            Missing::NoneNamed => "Infinity has no records for this game yet",
+                        };
+                        return s.update(|n| n.stats = Some(Err(words.into())));
+                    }
+                };
+                let r = self.http.send(Method::Get, &format!("{url}/v1/players/{}", segment(&name)), &[], None, QUICK);
                 let stats = match r {
                     Ok(r) if r.ok() => serde_json::from_value(r.body).map_err(|e| e.to_string()),
                     Ok(r) if r.status == 404 => Ok(Stats { name, ..Stats::default() }),
@@ -736,6 +746,7 @@ mod tests {
             beholder: url.clone(),
             version: "1".into(),
             records: None,
+            record: false,
             records_file: None,
         };
         let s = Service::start_with(&cfg, Http::default(), ann(&url)).unwrap();
@@ -766,6 +777,87 @@ mod tests {
         assert_eq!(saw("POST /identity/v1/presence"), 1, "one sign-in");
     }
 
+    /// While the list does not say where the records server is, races wait in the file, over a new start too. They are
+    /// sent once it says, and the player is told how it stands.
+    #[test]
+    fn races_wait_until_the_list_names_the_server() {
+        let taken = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let to = taken.clone();
+        let (records, _) = serve(Arc::new(move |s| match s.line.as_str() {
+            "POST /v1/events" => {
+                let b: Value = serde_json::from_slice(&s.body).unwrap();
+                lock(&to).extend(b["events"].as_array().unwrap().clone());
+                (200, json!({"taken": 1}), "")
+            }
+            "GET /v1/health" => (200, json!({"ok": true, "meeting": 27021}), ""),
+            _ => (200, json!(Stats { name: "Ann".into(), races: 2, ..Stats::default() }), ""),
+        }));
+        // As the network is today: no `records` key.
+        let list = Arc::new(Mutex::new(json!({"items": []})));
+        let says = list.clone();
+        let (url, _) = serve(Arc::new(move |s| match s.line.split('?').next().unwrap() {
+            "POST /identity/v1/presence" => (200, json!({"token": "t", "name": "Ann"}), ""),
+            "POST /identity/v1/tokens" => (200, json!({"token": "nplnid1.a.b", "name": "Ann"}), ""),
+            "GET /identity/v1/friends" => (200, json!({"friends": [], "incoming": []}), ""),
+            "GET /v2/overbright/listings" => (200, lock(&says).clone(), ""),
+            _ => (200, json!({}), ""),
+        }));
+        let file = std::env::temp_dir().join(format!("ob-records-wait-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let cfg = Config {
+            identity: url.clone(),
+            beholder: url.clone(),
+            version: "1".into(),
+            records: None,
+            record: true,
+            records_file: Some(file.clone()),
+        };
+        let start = || {
+            let s = Service::start_with(&cfg, Http::default(), ann(&url)).unwrap();
+            until("online", || s.snapshot().name.is_some());
+            s
+        };
+        let race = |s: &Service| s.record("Ann", |_| records::test_race(None, "Ann", &[]).what);
+        let waiting = || {
+            let read = std::fs::read(&file).unwrap_or_default();
+            serde_json::from_slice::<Vec<Value>>(&read).map_or(0, |v| v.len())
+        };
+        let page = |s: &Service| {
+            s.refresh_stats();
+            until("the page", || s.snapshot().stats.is_some());
+            s.snapshot().stats.unwrap()
+        };
+        let s = start();
+        race(&s);
+        until("the first race kept", || waiting() == 1);
+        assert_eq!(page(&s), Err("Records cannot be found yet: your races are kept".into()));
+        assert!(s.papers().meeting().unwrap_err().contains("Try again in a minute"));
+        drop(s);
+        // A new start, and a list that says there is none: that is no reason to throw a race away either.
+        *lock(&list) = json!({"items": [], "records": ""});
+        let s = start();
+        race(&s);
+        until("the second race kept", || waiting() == 2);
+        assert_eq!(page(&s), Err("Infinity has no records for this game yet".into()));
+        drop(s);
+        // The key is missing again, and comes while the game runs.
+        *lock(&list) = json!({"items": []});
+        let s = start();
+        assert!(page(&s).is_err());
+        assert_eq!((waiting(), lock(&taken).len()), (2, 0));
+        *lock(&list) = json!({"items": [], "records": records});
+        let end = Instant::now() + Duration::from_secs(30);
+        while lock(&taken).len() < 2 {
+            assert!(Instant::now() < end, "sent");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        until("nothing waits", || waiting() == 0);
+        assert_eq!(page(&s).map(|s| s.races), Ok(2));
+        assert_eq!(s.papers().meeting().as_deref(), Ok("127.0.0.1:27021"));
+        drop(s);
+        std::fs::remove_file(&file).unwrap();
+    }
+
     /// Another account in the Launcher is seen at once, also one that cannot sign in: nothing is left of the one before.
     #[test]
     fn another_account_is_noticed_even_when_it_cannot_sign_in() {
@@ -784,6 +876,7 @@ mod tests {
             beholder: url.clone(),
             version: "1".into(),
             records: None,
+            record: false,
             records_file: None,
         };
         let s = Service::start_with(&cfg, Http::default(), ann(&url)).unwrap();

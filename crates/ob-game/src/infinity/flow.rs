@@ -214,6 +214,7 @@ impl Game {
             beholder: cfg.beholder.clone(),
             version: ob_core::build_info::VERSION.into(),
             records: cfg.records.clone(),
+            record: cfg.record,
             records_file: Some(cfg.home.join("records.json")),
         };
         let service = Service::start(&ask).map_err(|e| log::error!("infinity: {e}")).ok();

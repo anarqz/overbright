@@ -176,7 +176,7 @@ mod tests {
         assert_eq!(without_rooms(&of(server_of("R7KQ-2XMB-T4A"))), hidden);
         let two = format!("{}, {}", audience("R7KQ"), audience("AAAA"));
         assert_eq!(without_rooms(&two), "https://***.overbright.invalid, https://***.overbright.invalid");
-        for as_it_is in ["", "signed in to Infinity as Ann", "https://overbright.infinitymp.dev does not answer: x"] {
+        for as_it_is in ["", "signed in to Infinity as Ann", "https://records.example.net does not answer: x"] {
             assert_eq!(without_rooms(as_it_is), as_it_is);
         }
     }

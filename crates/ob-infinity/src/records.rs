@@ -238,8 +238,10 @@ mod sender {
     use super::*;
     use crate::http::{Http, Method, QUICK};
     use crate::identity::Session;
+    use crate::servers::Servers;
     use serde_json::json;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     /// The most events kept for later; the oldest go first.
@@ -253,27 +255,35 @@ mod sender {
         event: Event,
     }
 
+    /// A pass for the records server.
+    struct Pass {
+        who: String,
+        server: String,
+        token: String,
+        at: Instant,
+    }
+
     pub(crate) struct Sender {
         http: Http,
-        url: String,
+        servers: Arc<Servers>,
         version: String,
         file: Option<PathBuf>,
         kept: Vec<Kept>,
-        token: Option<(String, String, Instant)>,
+        pass: Option<Pass>,
         next: Instant,
         misses: u32,
     }
 
     impl Sender {
-        pub(crate) fn new(http: Http, url: &str, version: &str, file: Option<PathBuf>) -> Sender {
+        pub(crate) fn new(http: Http, servers: Arc<Servers>, version: &str, file: Option<PathBuf>) -> Sender {
             let kept = file.as_ref().and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok());
             Sender {
                 http,
-                url: url.trim().trim_end_matches('/').into(),
+                servers,
                 version: version.into(),
                 file,
                 kept: kept.unwrap_or_default(),
-                token: None,
+                pass: None,
                 next: Instant::now(),
                 misses: 0,
             }
@@ -316,22 +326,28 @@ mod sender {
             if batch.is_empty() {
                 return self.later();
             }
+            // Whatever the list says, nothing is dropped: it goes to the server that is named one day.
+            let Ok(server) = self.servers.records() else {
+                self.next = Instant::now() + Duration::from_secs(5);
+                return;
+            };
             let ids: Vec<String> = batch.iter().map(|k| k.event.id.clone()).collect();
             let events: Vec<&Event> = batch.iter().map(|k| &k.event).collect();
             let body = json!({"version": self.version, "events": events}).to_string();
-            let token = match &self.token {
-                Some((who, t, at)) if *who == me.name && at.elapsed() < TOKEN_LASTS => t.clone(),
-                _ => match session.token_for(&self.url) {
+            let token = match &self.pass {
+                Some(p) if p.who == me.name && p.server == server && p.at.elapsed() < TOKEN_LASTS => p.token.clone(),
+                _ => match session.token_for(&server) {
                     // Nobody else signed in meanwhile.
                     Ok(t) if session.signed().is_ok_and(|now| now == me) => {
-                        self.token = Some((me.name, t.clone(), Instant::now()));
+                        let server = server.clone();
+                        self.pass = Some(Pass { who: me.name, server, token: t.clone(), at: Instant::now() });
                         t
                     }
                     _ => return self.later(),
                 },
             };
             let auth = format!("Bearer {token}");
-            let url = format!("{}/v1/events", self.url);
+            let url = format!("{server}/v1/events");
             match self.http.send(Method::Post, &url, &[("Authorization", &auth)], Some(body.as_bytes()), QUICK) {
                 // 400, 413: it will not be taken the next time either.
                 Ok(r) if r.ok() || matches!(r.status, 400 | 413) => {
@@ -345,7 +361,7 @@ mod sender {
                 }
                 Ok(r) => {
                     log::warn!("infinity: records: {}", r.code());
-                    self.token = None;
+                    self.pass = None;
                     self.later();
                 }
                 Err(e) => {
@@ -407,6 +423,7 @@ mod tests {
     use super::*;
     use crate::http::Http;
     use crate::identity::tests::{ann, serve};
+    use crate::servers::Servers;
     use serde_json::{Value, json};
     use std::sync::{
         Arc,
@@ -455,7 +472,8 @@ mod tests {
         let file = std::env::temp_dir().join(format!("ob-records-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&file);
         let session = ann(&url);
-        let make = || Sender::new(Http::default(), &url, "1", Some(file.clone()));
+        let servers = || Arc::new(Servers::new(Http::default(), &url, Some(&url)));
+        let make = || Sender::new(Http::default(), servers(), "1", Some(file.clone()));
         let posts = || seen.lock().unwrap().iter().filter(|s| s.line == "POST /v1/events").cloned().collect::<Vec<_>>();
         let mut s = make();
         s.add("Ann".into(), test_race(None, "Ann", &[]));
@@ -471,6 +489,35 @@ mod tests {
         assert!(posts()[1].head.to_lowercase().contains("bearer nplnid1.a.b"));
         let kept: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!((kept.as_array().unwrap().len(), &kept[0]["who"]), (1, &json!("Bob")));
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// The file as the released 0.17.1 left it, which had one server's address built in: the file names none, so what
+    /// waits there goes to whichever server the list names.
+    #[test]
+    fn what_0_17_1_kept_goes_to_the_server_in_the_list() {
+        const LEFT: &str = r#"[{"who":"Ann","event":{"id":"0123456789abcdef0123456789abcdef","at":1798300000,"kind":"race","key":"0123456789abcdef0123456789abcdef","source":"quick","mode":"circuit","track":4001,"reverse":false,"laps":2,"racers":1,"own":{"place":1,"ended":"finished","time_ms":60000,"score":null,"car":"240SX","top_speed":50.0,"average_speed":40.0,"distance":2400.0,"shifts":9,"perfect_shifts":2,"drift":null},"lap_times":[{"ms":31000,"place":1},{"ms":29000,"place":1}],"standings":[]}},{"who":"Ann","event":{"id":"fedcba9876543210fedcba9876543210","at":1798300100,"kind":"visit","lobby":"R7KQ","public":true,"hosted":false,"seconds":61,"most_players":3}}]"#;
+        let (records, taken) = serve(Arc::new(|_| (200, json!({"taken": 2}), "")));
+        let named = records.clone();
+        let (url, seen) = serve(Arc::new(move |s| match s.line.as_str() {
+            "POST /identity/v1/presence" => (200, json!({"token": "t", "name": "Ann"}), ""),
+            "GET /v2/overbright/listings" => (200, json!({"items": [], "records": named}), ""),
+            _ => (200, json!({"token": "nplnid1.a.b", "name": "Ann"}), ""),
+        }));
+        let file = std::env::temp_dir().join(format!("ob-records-0171-{}.json", std::process::id()));
+        std::fs::write(&file, LEFT).unwrap();
+        let servers = Arc::new(Servers::new(Http::default(), &url, None));
+        Sender::new(Http::default(), servers, "1", Some(file.clone())).step(&ann(&url));
+        let taken = taken.lock().unwrap();
+        assert_eq!(taken.iter().map(|s| s.line.as_str()).collect::<Vec<_>>(), ["POST /v1/events"]);
+        let (sent, left): (Value, Value) =
+            (serde_json::from_slice(&taken[0].body).unwrap(), serde_json::from_str(LEFT).unwrap());
+        assert_eq!(sent["events"], json!([left[0]["event"], left[1]["event"]]), "word for word");
+        // The pass is made out to the server that takes them.
+        let seen = seen.lock().unwrap();
+        let pass = seen.iter().find(|s| s.line == "POST /identity/v1/tokens").unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&pass.body).unwrap()["aud"], json!(records));
+        assert_eq!(std::fs::read(&file).unwrap(), b"[]");
         std::fs::remove_file(&file).unwrap();
     }
 }
