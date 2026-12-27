@@ -96,8 +96,8 @@ refused. The meeting server and the relay know no accounts: the host of a lobby 
 
 Two files are made beside the database: `infinity.key` (`--key-file`), the server's own key, which only one server at a time
 can use, and `infinity.key.network`, the network's public keys. With the second, a server that starts while the
-network is away knows its players at once. Each `--also-url` has two such files of its own (`infinity.key.also1`, …), whose
-key is of no other use.
+network is away knows its players at once. Each `--also-url` has two such files of its own (`infinity.key.also1`, …), made
+anew at every start. If they cannot be made, the log says so and the server runs without that address.
 
 **The app's secret is not needed.** The server is in no list and reports no results to another, which is all that a secret
 is for; players' passes are made out to it because its address is the app's records server on the network's site. If it is

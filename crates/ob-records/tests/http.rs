@@ -242,6 +242,67 @@ fn passes_for_either_address_are_the_same_player_s() {
     assert!(why.contains("records.example.net") && why.contains("is not a server's address"), "{why}");
 }
 
+/// What is kept for a second address is made anew at each start: nothing in it can keep the server from starting. What is
+/// the first one's stays as it is.
+#[test]
+fn a_damaged_file_of_a_second_address_stops_nothing() {
+    const NEW: &str = "https://records.example.org";
+    const OLD: &str = "https://records.example.net";
+    // An Identity Provider that is away: the keys are those that the first address has kept.
+    const AWAY: &str = "http://127.0.0.1:9";
+    let folder = Folder::new("damaged");
+    let file = |name: &str| folder.0.join(name);
+    let issuer = || Issuer::new(AWAY, 4);
+    let mut kept = issuer().keys();
+    kept["identity"] = json!(AWAY);
+    let kept = kept.to_string();
+    std::fs::write(file("infinity.key.network"), &kept).unwrap();
+    // A start, what passes for the first address, the second and a third are answered, and the end.
+    let run = || {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/events", l.local_addr().unwrap());
+        let options = Options { also: vec![OLD.into()], ..Options::default() };
+        let app = App::with(Store::memory().unwrap(), NEW, folder.network(AWAY), options).unwrap();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let ended = async move {
+            while stopped.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let served = std::thread::spawn(move || ob_records::serve(app, l, ended));
+        let http = Http::default();
+        let says = [NEW, OLD, "https://elsewhere.example"].map(|aud| {
+            let auth = format!("Bearer {}", issuer().sign("Ann", aud, ob_infinity::unix_now()));
+            let body = b"{\"version\":\"1\",\"events\":[]}";
+            http.send(Method::Post, &url, &[("Authorization", &auth)], Some(body), QUICK).unwrap().status
+        });
+        drop((http, stop));
+        served.join().unwrap().unwrap();
+        says
+    };
+    assert_eq!(run(), [200, 200, 401]);
+    let first = std::fs::read(file("infinity.key")).unwrap();
+    let second = std::fs::read(file("infinity.key.also1")).unwrap();
+    for damaged in [&b"this is no key"[..], &second[..20], &[0; 45], b""] {
+        std::fs::write(file("infinity.key.also1"), damaged).unwrap();
+        std::fs::write(file("infinity.key.also1.network"), &kept[..kept.len() / 2]).unwrap();
+        assert_eq!(run(), [200, 200, 401], "{damaged:?}");
+        let anew = std::fs::read(file("infinity.key.also1")).unwrap();
+        assert!(anew.len() == second.len() && anew != damaged);
+        assert_eq!(std::fs::read_to_string(file("infinity.key.also1.network")).unwrap(), kept);
+    }
+    // One that cannot be made: the first address goes on alone.
+    std::fs::remove_file(file("infinity.key.also1")).unwrap();
+    std::fs::create_dir(file("infinity.key.also1")).unwrap();
+    assert_eq!(run(), [200, 401, 401]);
+    assert_eq!(std::fs::read(file("infinity.key")).unwrap(), first, "the server's own key is never touched");
+    assert_eq!(std::fs::read_to_string(file("infinity.key.network")).unwrap(), kept);
+    // But one that is damaged of the server's own is not written over.
+    std::fs::write(file("infinity.key"), "this is no key").unwrap();
+    assert!(App::new(Store::memory().unwrap(), NEW, folder.network(AWAY)).is_err());
+    assert_eq!(std::fs::read(file("infinity.key")).unwrap(), b"this is no key");
+}
+
 #[test]
 fn every_request_counts_against_the_address_its_proxy_names() {
     use ob_records::flood::{Flood, Mode};

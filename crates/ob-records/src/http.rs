@@ -94,32 +94,45 @@ impl App {
                 addresses.push(also);
             }
         }
-        let open = |(n, address): (usize, &String)| {
-            // The SDK's server knows one address and keeps its key file to itself, so each has its own. The secret is the
-            // first one's: the others only read passes.
-            let mut key_file = network.key_file.clone().into_os_string();
-            let mut secret_key = network.secret.clone();
-            let mut about = String::new();
-            if n > 0 {
-                key_file.push(format!(".also{n}"));
-                secret_key.clear();
-                about = format!(" ({address})");
-            }
+        let open = |address: &str, secret: &str, key_file: PathBuf, about: String| {
             Server::open(Config {
-                secret_key,
+                secret_key: secret.into(),
                 game: ob_infinity::GAME.into(),
                 version: env!("CARGO_PKG_VERSION").into(),
-                address: address.clone(),
-                key_file: key_file.into(),
+                address: address.into(),
+                key_file,
                 identity: network.identity.clone(),
                 log: infinity::Log::new(move |line| log::info!("infinity{about}: {line}")),
                 // Lobbies are their hosts' own to list, and the boards are here: nothing to tell the network.
                 ..Config::default()
             })
         };
-        let network = addresses.iter().enumerate().map(open).collect::<Result<_, _>>()?;
+        let beside = |more: &str| {
+            let mut name = network.key_file.clone().into_os_string();
+            name.push(more);
+            PathBuf::from(name)
+        };
+        // Read before the first one runs, which writes them again.
+        let keys = std::fs::read(beside(".network"));
+        // First, and alone with its key file: while another server runs with it, nothing of that one is touched.
+        let mut servers = vec![open(&addresses[0], &network.secret, network.key_file.clone(), String::new())?];
+        for (n, address) in addresses.iter().enumerate().skip(1) {
+            // The SDK's server knows one address and keeps its key file to itself, so each has its own. That key is of no
+            // use to anybody, so it is made anew each time: a damaged one must not keep the server from starting.
+            let key_file = beside(&format!(".also{n}"));
+            let _ = std::fs::remove_file(&key_file);
+            if let Ok(keys) = &keys {
+                let _ = std::fs::write(beside(&format!(".also{n}.network")), keys);
+            }
+            match open(address, "", key_file, format!(" ({address})")) {
+                Ok(s) => servers.push(s),
+                // Mistyped: said at once, as for the first.
+                Err(why) if why.contains("is not a server's address") => return Err(why),
+                Err(why) => log::error!("players' passes for {address} are NOT taken, the others are: {why}"),
+            }
+        }
         let Options { flood, meeting, .. } = options;
-        Ok(Arc::new(App { store: Mutex::new(store), network, meeting, buckets: Mutex::default(), flood }))
+        Ok(Arc::new(App { store: Mutex::new(store), network: servers, meeting, buckets: Mutex::default(), flood }))
     }
 
     fn allowed(&self, who: &str) -> bool {
