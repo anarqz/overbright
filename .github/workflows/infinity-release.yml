@@ -66,6 +66,9 @@ jobs:
           # The tar.gz stays beside it: it is what Overbright's own launcher updates itself with on Linux.
           sha256sum overbright-*.zip overbright-*.tar.gz > SHA256SUMS
           cp "$GITHUB_WORKSPACE/infinity.json" .
+      - name: Refuse a game server's address in what goes out
+        working-directory: ${{ runner.temp }}/out
+        run: python3 -I "$GITHUB_WORKSPACE/scripts/release/addresses.py" overbright-*.zip overbright-*.tar.gz infinity.json
       - name: Keep the archives
         uses: actions/upload-artifact@v4
         with:

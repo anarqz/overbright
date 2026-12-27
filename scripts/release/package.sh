@@ -4,11 +4,12 @@
 #   overbright-<version>-linux-x86_64.tar.gz    overbright-<version>-windows-x86_64.zip
 # and checks them. Nothing is uploaded or published: the archives stay in <out dir>.
 #
-#   package.sh [--no-build] [--no-wine] [--plant home-text|home-binary|file] <commit> <out dir>
+#   package.sh [--no-build] [--no-wine] [--plant home-text|home-binary|address|file] <commit> <out dir>
 #     --no-build   reuse <out dir>/build from an earlier run (the same commit; the version check proves it)
 #     --no-wine    skip the checks under Wine (reported as SKIP; a release needs them)
 #     --plant K    test the checks: plant a bad input after assembling (home-text: a home path in README.txt,
-#                  home-binary: one appended to the game, file: an extra file); the run must end in FAIL
+#                  home-binary: one appended to the game, address: a game server's address appended to the game,
+#                  file: an extra file); the run must end in FAIL
 #
 # Environment:
 #   SOURCE_URL   where the source code is published (README.txt, the build's OB_SOURCE_URL). Unset: the
@@ -33,14 +34,14 @@ while [ $# -gt 0 ]; do
         --no-build) BUILD=0 ;;
         --no-wine) WINE=0 ;;
         --plant) PLANT=${2:?--plant needs a kind}; shift ;;
-        -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
         -*) echo "package.sh: unknown option $1" >&2; exit 2 ;;
         *) break ;;
     esac
     shift
 done
-[ $# -eq 2 ] || { sed -n '2,25p' "$0" >&2; exit 2; }
-case $PLANT in ""|home-text|home-binary|file) ;; *) echo "package.sh: --plant home-text|home-binary|file" >&2; exit 2 ;; esac
+[ $# -eq 2 ] || { sed -n '2,26p' "$0" >&2; exit 2; }
+case $PLANT in ""|home-text|home-binary|address|file) ;; *) echo "package.sh: --plant home-text|home-binary|address|file" >&2; exit 2 ;; esac
 [ -f "$REPO/scripts/local.env" ] && . "$REPO/scripts/local.env"
 OUT=$(mkdir -p "$2" && cd "$2" && pwd)
 LOG=$OUT/checks.txt; : > "$LOG"
@@ -186,6 +187,7 @@ fi
 case $PLANT in
     home-text) echo "planted: /home/x/secret" >> "$S/$LIN/README.txt"; say "PLANTED a home path in $LIN/README.txt" ;;
     home-binary) printf '\0/home/x/planted\0' >> "$S/$WIN/game.exe"; say "PLANTED a home path at the end of $WIN/game.exe" ;;
+    address) printf '\0https://play.infinitymp.dev\0' >> "$S/$LIN/game"; say "PLANTED a game server's address at the end of $LIN/game" ;;
     file) cp "$B/dist/linux/game" "$S/$LIN/car_check"; say "PLANTED an extra file $LIN/car_check" ;;
 esac
 
@@ -300,6 +302,13 @@ done
         || say "FAIL  $n: archive text: no verdict from the privacy scan ($W/scan-$n.txt)"; FAILS=$((FAILS + 1)); }
     grep -q '^ok .*embedded game data' "$W/scan-$n.txt" || { grep -q '^FAIL .*embedded game data' "$W/scan-$n.txt" \
         || say "FAIL  $n: embedded game data: no verdict from the privacy scan ($W/scan-$n.txt)"; FAILS=$((FAILS + 1)); }
+done
+
+# 5b. no game server's address in anything that ships: they come from Beholder's list
+for d in "$L" "$WD"; do
+    n=$(basename "$d")
+    if python3 -I "$HERE/addresses.py" "$d" > "$W/addresses-$n.txt" 2>&1; then ok "$n: $(sed -n 's/^ok *//p' "$W/addresses-$n.txt")"
+    else bad "$n: $(tail -n 5 "$W/addresses-$n.txt" | tr '\n' ' ')"; fi
 done
 
 # 6. the Linux programs from the unpacked archive: empty HOME, no GPU, no display
