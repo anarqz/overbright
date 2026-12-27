@@ -216,6 +216,7 @@ impl Game {
             records: cfg.records.clone(),
             record: cfg.record,
             records_file: Some(cfg.home.join("records.json")),
+            servers_file: Some(cfg.home.join("servers.json")),
         };
         let service = Service::start(&ask).map_err(|e| log::error!("infinity: {e}")).ok();
         let mut i = Infinity::new(cfg, service);

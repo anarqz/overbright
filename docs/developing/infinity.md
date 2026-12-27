@@ -55,15 +55,28 @@ No address of a game server is in the code, the settings or a release, so that a
 | `records` in the list | What the game does |
 |---|---|
 | An address (`https://host[:port]`) | It is used. The list is asked again after 10 minutes, and the address stays until the list names another. |
-| `""` | The game has no records server. Races wait in the file all the same, and the list is asked again after a minute. |
-| No such key, or no answer | Not known. Races wait in the file, and the list is asked again after 5 seconds, then less often, up to a minute. |
+| `""` | The game has no records server, and the one known before is forgotten. Races wait in the file all the same, and the list is asked again after a minute. |
+| No such key, or no answer | The address and the port known last are used. Without any, races wait in the file. The list is asked again after 5 seconds, then less often, up to a minute. |
+
+What was known last is in `infinity/servers.json` in the data folder, by the list that said it. It is read by the same rules as
+the list (`https` only), never before the list was asked, and a typed address is never written there. When the records server
+fails (no answer, a refused pass, an answer that is no records server's) the list is asked again within 5 to 60 seconds,
+by chance, and not after the 10 minutes: it may have moved.
+
+What an old address may cost, only while the list is silent: whoever has that name and a certificate for it is told the
+player's gamertag and the races that wait, with a pass that is good for that address alone, and for minutes. (A new server
+that still takes passes for the old name takes that one too, so do not let go of a name while a server has it in
+`--also-url`.) A race leaves the file only when a records server says it took it, so the old server, if it still runs, may
+take some that the new one never sees. And players sent to two meeting servers do not find each other. When a server moves,
+let the old name lead to the new one for a while (`--also-url`), and keep the name.
 
 The list is asked only when an address is needed. While there is none, *Your record* says so, and so does whoever tries to
 make or join a lobby. The file of waiting races (`infinity/records.json` in the data folder) names no server: what an older
 release left in it goes to the server in the list.
 
 `scripts/release/addresses.py` refuses a release that has a game server's address in any of its files. There is one exception for
-now, `rooms.records` in `infinity.json`: the Launchers up to 0.2.1 know the records server from there only.
+now, `rooms.records` in `infinity.json`: the Launchers up to 0.2.1 know the records server from there only. The known game
+servers' names are listed in it and refused wherever they stand; add a new game's there.
 
 ## How a lobby works
 
@@ -96,10 +109,11 @@ cargo build --release -p ob-records
 ob-records --db records.db --url https://records.example --meeting 0.0.0.0:27021 --meeting-identity meeting.id --relay
 ```
 
-It listens for HTTP on `127.0.0.1:7300`, behind a TLS proxy of yours. `--url` must be the address Beholder's list
-gives the games, because players' passes are addressed to it. The meeting server's UDP port must be open to the internet, and
-the name in `--url` must lead to this machine for UDP too: the games look for the meeting server there. With
-`--relay` the traffic of players who cannot reach each other passes through this machine.
+It listens for HTTP on `127.0.0.1:7300`, behind a TLS proxy of yours. `--url` must be the address Beholder's list gives the
+games, in lower case and without a slash at the end, because players' passes are addressed to that very text. The meeting
+server's UDP port must be open to the internet, and the name in `--url` must lead to this machine for UDP too: the games
+look for the meeting server there. With `--relay` the traffic of players who cannot reach each other passes through this
+machine.
 
 A server that moves to another address keeps the players of the old one with `--also-url URL` (several times, or
 `OVERBRIGHT_ALSO_URL` with commas; the flag wins): passes addressed to it are taken too. Whichever a pass is for, it is the

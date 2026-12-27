@@ -237,7 +237,7 @@ pub(crate) use sender::Sender;
 mod sender {
     use super::*;
     use crate::http::{Http, Method, QUICK};
-    use crate::identity::Session;
+    use crate::identity::{Session, Trouble};
     use crate::servers::Servers;
     use serde_json::json;
     use std::path::PathBuf;
@@ -298,15 +298,8 @@ mod sender {
 
         fn save(&self) {
             let Some(f) = &self.file else { return };
-            let write = || -> std::io::Result<()> {
-                if let Some(d) = f.parent() {
-                    std::fs::create_dir_all(d)?;
-                }
-                let part = f.with_extension("part");
-                std::fs::write(&part, serde_json::to_vec(&self.kept)?)?;
-                std::fs::rename(&part, f)
-            };
-            if let Err(e) = write() {
+            let written = serde_json::to_vec(&self.kept).map_err(Into::into).and_then(|b| crate::replace(f, &b));
+            if let Err(e) = written {
                 log::warn!("infinity: records not kept for later: {e}");
             }
         }
@@ -343,14 +336,21 @@ mod sender {
                         self.pass = Some(Pass { who: me.name, server, token: t.clone(), at: Instant::now() });
                         t
                     }
-                    _ => return self.later(),
+                    t => {
+                        // The network knows no such server of this game (any more).
+                        if let Err(Trouble::Refused { .. }) = t {
+                            self.servers.failed(&server);
+                        }
+                        return self.later();
+                    }
                 },
             };
             let auth = format!("Bearer {token}");
             let url = format!("{server}/v1/events");
             match self.http.send(Method::Post, &url, &[("Authorization", &auth)], Some(body.as_bytes()), QUICK) {
-                // 400, 413: it will not be taken the next time either.
-                Ok(r) if r.ok() || matches!(r.status, 400 | 413) => {
+                // Only a records server's own word takes them out of the file: at an address that was left, anything may
+                // answer. BODY, 413: it will not be taken the next time either.
+                Ok(r) if r.ok() && r.body["taken"].is_u64() || r.status == 413 || r.code() == "BODY" => {
                     if !r.ok() {
                         log::warn!("infinity: the records server refused {} event(s): {}", ids.len(), r.code());
                     }
@@ -362,10 +362,15 @@ mod sender {
                 Ok(r) => {
                     log::warn!("infinity: records: {}", r.code());
                     self.pass = None;
+                    // Too many requests: it is there.
+                    if r.status != 429 {
+                        self.servers.failed(&server);
+                    }
                     self.later();
                 }
                 Err(e) => {
                     log::warn!("infinity: records: {e}");
+                    self.servers.failed(&server);
                     self.later();
                 }
             }
@@ -472,7 +477,7 @@ mod tests {
         let file = std::env::temp_dir().join(format!("ob-records-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&file);
         let session = ann(&url);
-        let servers = || Arc::new(Servers::new(Http::default(), &url, Some(&url)));
+        let servers = || Arc::new(Servers::new(Http::default(), &url, Some(&url), None));
         let make = || Sender::new(Http::default(), servers(), "1", Some(file.clone()));
         let posts = || seen.lock().unwrap().iter().filter(|s| s.line == "POST /v1/events").cloned().collect::<Vec<_>>();
         let mut s = make();
@@ -506,7 +511,7 @@ mod tests {
         }));
         let file = std::env::temp_dir().join(format!("ob-records-0171-{}.json", std::process::id()));
         std::fs::write(&file, LEFT).unwrap();
-        let servers = Arc::new(Servers::new(Http::default(), &url, None));
+        let servers = Arc::new(Servers::new(Http::default(), &url, None, None));
         Sender::new(Http::default(), servers, "1", Some(file.clone())).step(&ann(&url));
         let taken = taken.lock().unwrap();
         assert_eq!(taken.iter().map(|s| s.line.as_str()).collect::<Vec<_>>(), ["POST /v1/events"]);
@@ -519,5 +524,39 @@ mod tests {
         assert_eq!(serde_json::from_slice::<Value>(&pass.body).unwrap()["aud"], json!(records));
         assert_eq!(std::fs::read(&file).unwrap(), b"[]");
         std::fs::remove_file(&file).unwrap();
+    }
+
+    /// The list is silent and the server it named last has moved: what answers there takes no race out of the file. The
+    /// races go to the new one once the list speaks.
+    #[test]
+    fn a_race_is_not_lost_at_an_address_that_was_left() {
+        let (old, asked) = serve(Arc::new(|_| (200, json!("Welcome"), "")));
+        let (new, taken) = serve(Arc::new(|_| (200, json!({"taken": 1}), "")));
+        let says = Arc::new(std::sync::Mutex::new((200, json!({"items": [], "records": old}), "")));
+        let list = says.clone();
+        let (url, seen) = serve(Arc::new(move |s| match s.line.as_str() {
+            "POST /identity/v1/presence" => (200, json!({"token": "t", "name": "Ann"}), ""),
+            "GET /v2/overbright/listings" => list.lock().unwrap().clone(),
+            _ => (200, json!({"token": "nplnid1.a.b", "name": "Ann"}), ""),
+        }));
+        let at = |n: &str| std::env::temp_dir().join(format!("ob-records-left-{}-{n}.json", std::process::id()));
+        let (file, kept) = (at("races"), at("servers"));
+        let _ = (std::fs::remove_file(&file), std::fs::remove_file(&kept));
+        let start = || {
+            let servers = Arc::new(Servers::new(Http::default(), &url, None, Some(kept.clone())));
+            servers.records().unwrap();
+            Sender::new(Http::default(), servers, "1", Some(file.clone()))
+        };
+        start().add("Ann".into(), test_race(None, "Ann", &[]));
+        *says.lock().unwrap() = (503, Value::Null, "");
+        start().step(&ann(&url));
+        assert_eq!(asked.lock().unwrap().iter().filter(|s| s.line == "POST /v1/events").count(), 1);
+        let pass = seen.lock().unwrap().iter().rfind(|s| s.line == "POST /identity/v1/tokens").unwrap().clone();
+        assert_eq!(serde_json::from_slice::<Value>(&pass.body).unwrap()["aud"], json!(old), "a pass for that address");
+        assert_ne!(std::fs::read(&file).unwrap(), b"[]", "not taken by whoever that is");
+        *says.lock().unwrap() = (200, json!({"items": [], "records": new}), "");
+        start().step(&ann(&url));
+        assert_eq!((taken.lock().unwrap().len(), std::fs::read(&file).unwrap()), (1, b"[]".to_vec()));
+        let _ = (std::fs::remove_file(&file), std::fs::remove_file(&kept));
     }
 }

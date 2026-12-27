@@ -57,6 +57,7 @@ fn the_services_themselves() {
         records: Some(records),
         record: true,
         records_file: None,
+        servers_file: None,
     };
     let start = |name: &str, pin: &str| {
         let s = Service::start_as(&cfg, name, pin).unwrap();

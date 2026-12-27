@@ -37,6 +37,8 @@ pub struct Config {
     /// Whether the player's races are recorded, and the file that keeps what the server has not taken yet.
     pub record: bool,
     pub records_file: Option<std::path::PathBuf>,
+    /// The file that keeps where the servers were last, for when nobody says.
+    pub servers_file: Option<std::path::PathBuf>,
 }
 
 /// How the player stands with Infinity.
@@ -283,7 +285,8 @@ impl Service {
 
     fn start_with(cfg: &Config, http: Http, session: Session) -> Result<Service, String> {
         let beholder = Beholder::new(http.clone(), &cfg.beholder, &cfg.version)?;
-        let servers = Arc::new(Servers::new(http.clone(), &cfg.beholder, cfg.records.as_deref()));
+        let servers =
+            Arc::new(Servers::new(http.clone(), &cfg.beholder, cfg.records.as_deref(), cfg.servers_file.clone()));
         let shared = Arc::new(Shared {
             session,
             servers: servers.clone(),
@@ -533,10 +536,13 @@ impl Work<'_> {
                 let r = self.http.send(Method::Get, &format!("{url}/v1/players/{}", segment(&name)), &[], None, QUICK);
                 let stats = match r {
                     Ok(r) if r.ok() => serde_json::from_value(r.body).map_err(|e| e.to_string()),
-                    Ok(r) if r.status == 404 => Ok(Stats { name, ..Stats::default() }),
+                    Ok(r) if r.code() == "NO_PLAYER" => Ok(Stats { name, ..Stats::default() }),
                     Ok(r) => Err(r.code()),
                     Err(e) => Err(e),
                 };
+                if stats.is_err() {
+                    s.servers.failed(&url);
+                }
                 let stats = stats.map_err(|e| {
                     log::warn!("infinity: record: {e}");
                     "Your record cannot be read right now.".to_string()
@@ -748,6 +754,7 @@ mod tests {
             records: None,
             record: false,
             records_file: None,
+            servers_file: None,
         };
         let s = Service::start_with(&cfg, Http::default(), ann(&url)).unwrap();
         until("online", || s.snapshot().status == Status::Online);
@@ -811,6 +818,7 @@ mod tests {
             records: None,
             record: true,
             records_file: Some(file.clone()),
+            servers_file: None,
         };
         let start = || {
             let s = Service::start_with(&cfg, Http::default(), ann(&url)).unwrap();
@@ -878,6 +886,7 @@ mod tests {
             records: None,
             record: false,
             records_file: None,
+            servers_file: None,
         };
         let s = Service::start_with(&cfg, Http::default(), ann(&url)).unwrap();
         until("online", || s.snapshot().name.is_some());

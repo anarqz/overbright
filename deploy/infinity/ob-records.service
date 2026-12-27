@@ -1,5 +1,7 @@
 # Overbright's server for Infinity: races and records in one SQLite file, the meeting server and the relay
-# (docs/developing/infinity.md, deploy/infinity/README.md). For a server of your own, edit --url.
+# (docs/developing/infinity.md, deploy/infinity/README.md). Put the server's own address in place of the made-up one in
+# --url before it runs: exactly as Beholder's list names it, in lower case and without a slash at the end. Players' passes
+# are made out to that text, and with any other every one of them is refused.
 [Unit]
 Description=Overbright records, meeting server and relay
 After=network-online.target
@@ -8,7 +10,7 @@ Wants=network-online.target
 [Service]
 User=overbright
 Group=overbright
-ExecStart=/usr/local/bin/ob-records --db /var/lib/overbright/records.db --url https://overbright.infinitymp.dev \
+ExecStart=/usr/local/bin/ob-records --db /var/lib/overbright/records.db --url https://records.example.net \
     --bind 127.0.0.1:7300 --meeting 0.0.0.0:27021 --meeting-identity /var/lib/overbright/meeting.id --relay
 Environment=RUST_LOG=info
 # Players who flood the server: watch logs them, enforce kicks them, off ignores them (docs/developing/infinity.md).

@@ -205,6 +205,7 @@ fn game_told(name: &str, pin: &str, at: [&str; 2], meeting: Meeting, records: Op
         records: cfg.records.clone(),
         record,
         records_file: Some(cfg.home.join("records.json")),
+        servers_file: Some(cfg.home.join("servers.json")),
     };
     let service = Service::start_as(&ask, name, pin).unwrap();
     game.infinity = Some(Infinity::new(cfg, Some(service)));
@@ -959,6 +960,7 @@ fn a_lobby_with_another_release() {
             records: Some(records),
             record: true,
             records_file: None,
+            servers_file: None,
         };
         game.infinity.as_mut().unwrap().service = Some(Service::start_as(&ask, name, pin).unwrap());
     }
