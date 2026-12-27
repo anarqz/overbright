@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 /// How long an address is good before the list is asked again: the server may have moved.
 const KNOWN_FOR: Duration = Duration::from_secs(600);
-/// The first wait after no answer; it doubles up to [`MOST`], which is also the wait after "there is none".
+/// The first wait after no answer; it doubles up to [`MOST`], which is also the wait after "there is none", and the least
+/// time between the two such answers that make the game forget the address it has.
 const FIRST: Duration = Duration::from_secs(5);
 const MOST: Duration = Duration::from_secs(60);
 /// How long an answer is waited for when there is a kept one to go on with.
@@ -43,6 +44,8 @@ struct Found {
     /// It stays when the list is away or does not say.
     known: Option<Known>,
     missing: Missing,
+    /// Since when the list says that there is none, and nothing else.
+    none_since: Option<Instant>,
     /// The list is asked again then.
     next: Option<Instant>,
     misses: u32,
@@ -138,13 +141,14 @@ impl Servers {
         // Held while the list is asked: whoever else wants to know waits for the same answer.
         let mut f = self.found();
         if f.next.is_none_or(|t| t <= now) {
-            f.next = Some(now + self.ask(&mut f));
+            f.next = Some(now + self.ask(&mut f, now));
         }
         f.known.as_ref().map(|k| k.records.clone()).ok_or(f.missing)
     }
 
     /// How long the answer will do.
-    fn ask(&self, f: &mut Found) -> Duration {
+    fn ask(&self, f: &mut Found, now: Instant) -> Duration {
+        let none_since = f.none_since.take();
         let answer = self.http.send(Method::Get, &self.list, &[], None, if f.known.is_some() { SPARE } else { QUICK });
         // Not everything that answers is Beholder, and an older one knows nothing of records servers.
         let says = |r: &Reply| r.ok() && r.body["records"].is_string() || r.status == 404 && r.code() == "UNKNOWN_GAME";
@@ -159,9 +163,14 @@ impl Servers {
                     }
                     return KNOWN_FOR;
                 }
-                // Its word that there is none counts as an address does. Anything else says nothing of the one before.
+                // Its word that there is none counts when it says so again a minute later: said once, by mistake, it would
+                // close every lobby. Anything else says nothing of the address before.
                 if r.body["records"].as_str().is_some_and(|a| a.trim().is_empty()) {
-                    self.note(f, None);
+                    let since = none_since.unwrap_or(now);
+                    f.none_since = Some(since);
+                    if now.saturating_duration_since(since) >= MOST {
+                        self.note(f, None);
+                    }
                 }
                 if f.missing != Missing::NoneNamed {
                     log::warn!("infinity: the list names no records server for this game");
@@ -278,7 +287,18 @@ mod tests {
         assert_eq!(at(now + 720, (404, json!({"error": {"code": "UNKNOWN_GAME"}}), "")), one);
         assert_eq!(at(now + 780, named("http://odd.example.net")), one);
         assert_eq!(at(now + 840, named("https://new.example.net")), Ok("https://new.example.net".into()));
-        assert_eq!(at(now + 1440, named("")), none, "its word, as an address is");
+        // "There is none" counts when it is said twice in a row, a minute apart.
+        let new = Ok("https://new.example.net".to_string());
+        assert_eq!(at(now + 1440, named("")), new, "once may be a mistake");
+        assert_eq!(at(now + 1500, named("https://new.example.net")), new, "and was one");
+        assert_eq!(at(now + 2100, named("")), new);
+        assert_eq!(at(now + 2160, (503, Value::Null, "")), new);
+        assert_eq!(at(now + 2220, named("")), new, "not in a row");
+        // Asked sooner because the server failed: too soon to count, and no new beginning.
+        s.found().next = None;
+        assert_eq!(at(now + 2250, named("")), new);
+        assert_eq!(at(now + 2310, named("")), none);
+        assert_eq!(at(now + 2370, named("https://new.example.net")), new);
     }
 
     #[test]
@@ -391,7 +411,12 @@ mod tests {
         assert_eq!(s.records(), Ok("http://127.0.0.1:9".into()));
         assert!(s.meeting().unwrap_err().contains("cannot be found right now"), "no port of another server");
         say(&list, names(""));
-        assert_eq!(start().records(), Err(Missing::NoneNamed));
+        let (s, now) = (start(), Instant::now());
+        assert_eq!(s.records_at(now), Ok("http://127.0.0.1:9".into()));
+        say(&list, away());
+        assert_eq!(start().records(), Ok("http://127.0.0.1:9".into()), "said once, it is still in the file");
+        say(&list, names(""));
+        assert_eq!(s.records_at(now + MOST), Err(Missing::NoneNamed));
         say(&list, away());
         assert_eq!(start().records(), Err(Missing::NotKnown), "nothing is left of it");
         std::fs::remove_file(&f).unwrap();
@@ -459,5 +484,16 @@ mod tests {
         typed().failed(&records);
         assert_eq!(std::fs::read(&f).unwrap(), b"as it was");
         std::fs::remove_file(&f).unwrap();
+    }
+
+    /// What the game finds on Infinity itself. It reads the list and the records server's health, signs nobody in and sends
+    /// nothing.
+    #[test]
+    #[ignore = "asks the live network, reading only"]
+    fn what_the_network_says_now() {
+        let s = Servers::new(Http::default(), crate::BEHOLDER, None, None);
+        println!("records: {:?}", s.records());
+        println!("meeting: {:?}", s.meeting());
+        assert!(s.records().is_ok());
     }
 }

@@ -55,7 +55,7 @@ No address of a game server is in the code, the settings or a release, so that a
 | `records` in the list | What the game does |
 |---|---|
 | An address (`https://host[:port]`) | It is used. The list is asked again after 10 minutes, and the address stays until the list names another. |
-| `""` | The game has no records server, and the one known before is forgotten. Races wait in the file all the same, and the list is asked again after a minute. |
+| `""` | The game has no records server. One known before is forgotten when the list says so twice in a row, a minute or more apart: once may be a mistake, and would close every lobby. Races wait in the file all the same, and the list is asked again after a minute. |
 | No such key, or no answer | The address and the port known last are used. Without any, races wait in the file. The list is asked again after 5 seconds, then less often, up to a minute. |
 
 What was known last is in `infinity/servers.json` in the data folder, by the list that said it. It is read by the same rules as
@@ -203,6 +203,8 @@ Do not copy `records.db` by hand while the server runs: the newest writes are in
 ## Tests
 
 - `cargo test --release -p ob-infinity -p ob-records`: no game files needed.
+- What a game finds on the live network, reading only: `cargo test --release -p ob-infinity what_the_network -- --ignored
+  --nocapture`.
 - `crates/ob-game-dev/src/tests/infinity_e2e.rs`: two whole games, a meeting server, a records server and stand-ins for
   Infinity's services in one process. It needs `NFSU2_ROOT`:
   `cargo test --release -p ob-game-dev --features dev-harness infinity`.
