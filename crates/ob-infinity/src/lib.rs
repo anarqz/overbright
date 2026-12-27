@@ -33,7 +33,7 @@ pub use infinity::{BEHOLDER, IDENTITY, canonical};
 
 /// Older releases whose lobbies this one can join: the same way to play and to talk to each other. To be emptied when a
 /// release changes either.
-const PLAYS_AS: [&str; 1] = ["0.17.0"];
+const PLAYS_AS: [&str; 2] = ["0.17.0", "0.17.1"];
 
 /// Whether this game, of version `ours`, can join a lobby of version `lobby`.
 pub fn plays_with(lobby: &str, ours: &str) -> bool {
@@ -78,9 +78,11 @@ mod tests {
     }
 
     #[test]
-    fn a_lobby_of_0_17_0_is_joined() {
-        assert!(plays_with("0.17.0", "0.17.1") && plays_with("0.18.0", "0.18.0"));
-        assert!(!plays_with("0.16.0", "0.17.1") && !plays_with("0.18.0", "0.17.1") && !plays_with("", "0.17.1"));
+    fn a_lobby_of_an_older_0_17_is_joined() {
+        assert!(
+            ["0.17.0", "0.17.1", "0.17.2"].iter().all(|v| plays_with(v, "0.17.2")) && plays_with("0.18.0", "0.18.0")
+        );
+        assert!(!plays_with("0.16.0", "0.17.2") && !plays_with("0.18.0", "0.17.2") && !plays_with("", "0.17.2"));
     }
 
     #[test]
