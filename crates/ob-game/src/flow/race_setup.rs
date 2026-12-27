@@ -387,6 +387,7 @@ impl Game {
         self.hud_state.hud = Hud::default();
         self.race_flow.last_race = Some((index, from_map, quick));
         self.sim.replay = None;
+        self.infinity_race_begins();
         Ok(())
     }
 

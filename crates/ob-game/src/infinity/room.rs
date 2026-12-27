@@ -166,7 +166,7 @@ impl Game {
     /// The game a new lobby starts with: the player's own Quick Race circuit (else sprint), for as many as can come.
     fn infinity_first_game(&self, public: bool) -> Option<LobbySetup> {
         let race = self.online_setup(screens::QrMode::Circuit).or_else(|| self.online_setup(screens::QrMode::Sprint))?;
-        let host = self.infinity.as_ref().and_then(|i| i.seen.name.clone()).unwrap_or_else(|| "Infinity".into());
+        let host = self.infinity.as_ref().and_then(|i| i.lobby_as.as_ref()).map_or("Infinity", |w| w.name.as_str());
         let name: String = format!("{host}'s lobby")
             .chars()
             .filter(|c| ob_net_proto::native_glyph(*c))

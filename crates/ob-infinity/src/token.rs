@@ -20,6 +20,17 @@ pub fn server_of(code: &str) -> String {
     audience(code)
 }
 
+/// `text` for the log: what is before the lobbies' common ending, a code or a part of one, is not told.
+pub fn without_rooms(text: &str) -> String {
+    let mut parts: Vec<&str> = text.split(SUFFIX).collect();
+    let end = parts.pop().unwrap_or_default();
+    let hidden = parts.iter().map(|p| {
+        let room = p.bytes().rev().take_while(|c| c.is_ascii_alphanumeric() || b"-_.".contains(c)).count();
+        format!("{}***{SUFFIX}", &p[..p.len() - room])
+    });
+    hidden.collect::<String>() + end
+}
+
 /// The room code in an address [`server_of`] made; `None` for any other (a room part alone, another game's server).
 pub fn code_of(server: &str) -> Option<String> {
     let code = server.strip_prefix("https://")?.strip_suffix(SUFFIX)?.to_ascii_uppercase();
@@ -73,7 +84,7 @@ impl Keyring {
         self.lock().check(token, audience, crate::GAME, now).map(|p| p.name).map_err(|bad| match bad {
             Bad::Invalid => "that Infinity sign-in is not valid",
             Bad::UnknownKey => "the host cannot check Infinity sign-ins right now: try again in a moment",
-            Bad::OtherPlace => "that Infinity sign-in is for another lobby",
+            Bad::OtherPlace => "that Infinity sign-in is for another lobby or another game",
             Bad::Expired => "that Infinity sign-in has run out: join again (and check both computers' clocks)",
         })
     }
@@ -155,6 +166,19 @@ mod tests {
             assert!(ring.check(bad, &aud, 1000).is_err(), "{bad}");
         }
         assert!(ring.fill(&serde_json::json!({})).is_err() && !ring.is_empty(), "the old keys stay");
+    }
+
+    #[test]
+    fn the_log_names_no_lobby() {
+        let of = |a: String| format!("Infinity makes out no pass for overbright to {a}: SERVER_NOT_REGISTERED");
+        let hidden = of("https://***.overbright.invalid".into());
+        assert_eq!(without_rooms(&of(audience("R7KQ"))), hidden);
+        assert_eq!(without_rooms(&of(server_of("R7KQ-2XMB-T4A"))), hidden);
+        let two = format!("{}, {}", audience("R7KQ"), audience("AAAA"));
+        assert_eq!(without_rooms(&two), "https://***.overbright.invalid, https://***.overbright.invalid");
+        for as_it_is in ["", "signed in to Infinity as Ann", "https://overbright.infinitymp.dev does not answer: x"] {
+            assert_eq!(without_rooms(as_it_is), as_it_is);
+        }
     }
 
     #[test]

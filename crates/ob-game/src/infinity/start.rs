@@ -1,7 +1,7 @@
 //! Making or joining a lobby, on a thread of its own: the name, the keys, the meeting server and the token are all
 //! asked over the network, and the game goes on drawing meanwhile.
 use super::config::Config;
-use ob_infinity::service::Papers;
+use ob_infinity::service::{Papers, Who};
 use ob_infinity::token::{Keyring, audience};
 use ob_online::net::{DEFAULT_PORT, Net, OnlineConfig, Pass, Role};
 use ob_presence::Feed;
@@ -9,8 +9,8 @@ use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
-/// The connection, and the gamertag it was made under.
-pub(super) type Started = Result<(Net, Receiver<Feed>, String), String>;
+/// The connection, and who it was made as.
+pub(super) type Started = Result<(Net, Receiver<Feed>, Who), String>;
 
 pub(super) struct Starting {
     pub(super) rx: Receiver<Started>,
@@ -78,9 +78,32 @@ fn check(keys: &Keyring, ask: &ob_server::GateAsk<'_>) -> Result<(), String> {
     if name == ask.name { Ok(()) } else { Err("that name is not the one signed in".into()) }
 }
 
+/// Why a lobby is left when another account is signed in than the one it was entered as.
+pub(super) fn another_account(name: &str) -> String {
+    format!("The Infinity Launcher is signed in as {name} now, so you left the lobby.")
+}
+
 fn start(cfg: &Config, papers: &Papers, local: Local, code: Option<&str>) -> Started {
+    let who = papers.who()?;
+    let made = connect(cfg, papers, local, code, who.name.clone());
+    // Whatever came of it: it is not what the player who is signed in now asked for.
+    if let Some(name) = papers.other_than(&who) {
+        if let Ok((net, _)) = made {
+            net.close();
+        }
+        return Err(another_account(&name));
+    }
+    made.map(|(net, rx)| (net, rx, who))
+}
+
+fn connect(
+    cfg: &Config,
+    papers: &Papers,
+    local: Local,
+    code: Option<&str>,
+    name: String,
+) -> Result<(Net, Receiver<Feed>), String> {
     let rendezvous = meeting(cfg)?;
-    let name = papers.name()?;
     let role = match code {
         Some(c) => {
             Role::Join(ob_net::JoinTarget::parse(c).map_err(|e| format!("That lobby's code cannot be read: {e}."))?)
@@ -91,7 +114,7 @@ fn start(cfg: &Config, papers: &Papers, local: Local, code: Option<&str>) -> Sta
     let keys = if code.is_none() { papers.keys()? } else { papers.keyring() };
     let asked = papers.clone();
     let online = OnlineConfig {
-        name: name.clone(),
+        name,
         role,
         rendezvous: Some(rendezvous),
         relay: cfg.relay,
@@ -101,8 +124,7 @@ fn start(cfg: &Config, papers: &Papers, local: Local, code: Option<&str>) -> Sta
             gate: ob_server::Gate::new(move |ask| check(&keys, ask)),
         }),
     };
-    let (net, rx) = Net::start(&online, local.car, 0x336699, local.names, Some(local.tracks))?;
-    Ok((net, rx, name))
+    Net::start(&online, local.car, 0x336699, local.names, Some(local.tracks))
 }
 
 /// Hosting: a room code nobody has seen before, and the usual port when it is free.

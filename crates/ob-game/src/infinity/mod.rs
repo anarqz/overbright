@@ -2,7 +2,7 @@
 //! from the game's own strips and dialogs.
 //!
 //! The game is played from the Infinity Launcher, which signs the player in: the game reads that sign-in
-//! (`ob_infinity::account`) and has none of its own. Without the Launcher (or `OVERBRIGHT_INFINITY=1`) nothing here
+//! (through `ob_infinity`) and has none of its own. Without the Launcher (or `OVERBRIGHT_INFINITY=1`) nothing here
 //! exists: `Game::infinity` is `None` and the menus are the original's.
 //!
 //! The lobby itself is the online play of `ob_online::net`: hosted by the player who makes it, found through the meeting
@@ -16,7 +16,7 @@ mod room;
 mod start;
 
 use config::Config;
-use ob_infinity::service::{Service, Snapshot};
+use ob_infinity::service::{Service, Snapshot, Who};
 use start::Starting;
 
 /// Which strip is up.
@@ -89,8 +89,10 @@ pub struct Infinity {
     /// The lobby the Launcher started the game for.
     pub join: Option<join::Join>,
     pub lobby: Option<InLobby>,
-    /// The gamertag this game is in the lobby under.
-    lobby_as: Option<String>,
+    /// Who this game is in the lobby as.
+    lobby_as: Option<Who>,
+    /// The gamertag and the account from when the race under way began: who drives it (`records`).
+    driver: (Option<String>, Option<String>),
     /// The online race this player ended, until the room's results come; and the stay in the lobby (`records`).
     race: Option<ob_infinity::records::Race>,
     stay: Option<records::Stay>,
@@ -115,6 +117,7 @@ impl Infinity {
             join: None,
             lobby: None,
             lobby_as: None,
+            driver: (None, None),
             race: None,
             stay: None,
             told: None,

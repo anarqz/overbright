@@ -123,6 +123,13 @@ impl Game {
         })
     }
 
+    /// A race begins: it is of the player signed in now, whoever is at its end.
+    pub fn infinity_race_begins(&mut self) {
+        if let Some(i) = self.infinity.as_mut() {
+            i.driver = (i.seen.name.clone(), i.seen.account.clone());
+        }
+    }
+
     /// A race is over for this player (`None`: without a finish), before anything of it is put away.
     pub fn infinity_race(&mut self, outcome: Option<&RaceOutcome>) {
         if !self.infinity_records() {
@@ -157,21 +164,25 @@ impl Game {
             lap_times,
             standings: Vec::new(),
         };
-        if let Some(s) = self.infinity.as_ref().and_then(|i| i.service.as_ref()) {
-            s.record(|id| What::Race(ob_infinity::records::Race { key: id.into(), ..told }));
+        let Some(i) = self.infinity.as_ref() else { return };
+        let (name, account) = &i.driver;
+        // Not signed in yet when it began: by now, if the account is still that one.
+        let who = name.as_ref().or(i.seen.name.as_ref().filter(|_| account.is_some() && *account == i.seen.account));
+        if let (Some(s), Some(who)) = (&i.service, who) {
+            s.record(who, |id| What::Race(ob_infinity::records::Race { key: id.into(), ..told }));
         }
     }
 
     /// The room's results: the race that waited for them goes out.
     pub fn infinity_results(&mut self, lines: &[ResultLine]) {
         let Some(i) = self.infinity.as_mut() else { return };
-        let (Some(mut race), Some(name)) = (i.race.take(), i.seen.name.clone()) else { return };
+        let (Some(mut race), Some(name)) = (i.race.take(), i.lobby_as.as_ref().map(|w| w.name.clone())) else { return };
         race.standings = lines.iter().map(standing).collect();
         race.racers = lines.len().max(1) as u32;
         let Some(me) = race.standings.iter().find(|s| s.name.eq_ignore_ascii_case(&name)) else { return };
         (race.own.place, race.own.ended, race.own.time_ms, race.own.score) = (me.place, me.ended, me.time_ms, me.score);
         if let Some(s) = &i.service {
-            s.record(|_| What::Race(race));
+            s.record(&name, |_| What::Race(race));
         }
     }
 
@@ -201,12 +212,13 @@ impl Game {
         let Some(i) = self.infinity.as_mut() else { return };
         i.race = None;
         let stay = i.stay.take();
-        let Some(s) = &i.service else { return };
+        // Theirs who were in it, whoever is signed in by now.
+        let (Some(s), Some(who)) = (&i.service, &i.lobby_as) else { return };
         if let Some(r) = left {
-            s.record(|_| What::Race(r));
+            s.record(&who.name, |_| What::Race(r));
         }
         if let Some(v) = stay {
-            s.record(|_| {
+            s.record(&who.name, |_| {
                 What::Visit(Visit {
                     lobby: v.lobby,
                     public: v.public,

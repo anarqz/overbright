@@ -10,7 +10,8 @@ Started any other way, the entry is not there and the game contacts none of Infi
 
 You sign in to Infinity in the Launcher, once for all your games. The game has no sign-in of its own: it uses the
 account the Launcher has chosen, and your gamertag is your name in lobbies. If nobody is signed in, the Infinity entry
-says so. If somebody else signs in there while you are in a lobby, the game leaves it and tells you why.
+says so. If somebody else signs in there while you make, join or are in a lobby, the game leaves it and tells you why. A race is
+recorded for the player who drove it.
 
 The name you typed for your career stays the career's: in a lobby everybody, you included, sees your gamertag, on the race
 display and in the results too.

@@ -57,8 +57,9 @@ game.
 4. The host's `Gate` checks the signature, the address, the game if one is named, the expiry and that the name in the token
    is the name in the hello.
 
-Who is signed in can change in the Launcher while the game runs. In a lobby, somebody else's sign-in ends the stay, with the
-reason; signing out only says so.
+Who is signed in can change in the Launcher while the game runs. In a lobby, or on the way into one, another
+account ends the stay, with the reason, also when it cannot sign in; signing out only says so. What is recorded goes under the
+name of who began the race or was in the lobby, and is sent when they are the one signed in.
 
 A code leads whoever holds it to the room, and the list is public. What keeps a stranger from using somebody's name is
 step 4, not the code.

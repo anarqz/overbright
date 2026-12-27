@@ -68,7 +68,7 @@ impl Session {
     }
 
     fn at(http: Http, identity: &str, own: Option<Folder>) -> Result<Session, String> {
-        let log = infinity::Log::new(|line| log::info!("infinity: {line}"));
+        let log = infinity::Log::new(|line| log::info!("infinity: {}", crate::token::without_rooms(line)));
         let folder = own.as_ref().map(|f| f.0.clone());
         let sdk = infinity::session::Session::new(log, http, identity, AppKey::read(crate::APP)?, folder);
         Ok(Session { sdk, unnamed: AtomicBool::new(false), own })
@@ -77,6 +77,11 @@ impl Session {
     /// The session, signed in now when there is none.
     pub fn signed(&self) -> Result<Signed, Trouble> {
         self.sdk.signed()
+    }
+
+    /// The gamertag the Launcher's file has now, whether it can sign in or not. Asks nobody.
+    pub fn account(&self) -> Option<String> {
+        self.sdk.name()
     }
 
     /// A request of the signed-in player; signs in (again) when needed. The answer, when it worked.

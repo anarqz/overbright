@@ -71,6 +71,9 @@ pub struct Snapshot {
     pub status: Status,
     /// The gamertag.
     pub name: Option<String>,
+    /// The account the Launcher has chosen, whether it can sign in or not. Another one than before takes `name` away
+    /// until it is signed in.
+    pub account: Option<String>,
     pub friends: Vec<Friend>,
     /// Who asks to be friends.
     pub requests: Vec<String>,
@@ -86,6 +89,22 @@ pub struct Snapshot {
     pub records: bool,
     /// This player's record as last asked for.
     pub stats: Option<Result<Stats, String>>,
+}
+
+/// Who a lobby is made or joined as.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Who {
+    /// The gamertag, as the Identity Provider signs it.
+    pub name: String,
+    /// The Launcher's account it is of ([`Snapshot::account`]).
+    pub account: String,
+}
+
+impl Who {
+    /// The account the Launcher has chosen since, when it is another one.
+    pub fn other<'a>(&self, now: &'a Snapshot) -> Option<&'a str> {
+        now.account.as_deref().filter(|a| !a.eq_ignore_ascii_case(&self.account))
+    }
 }
 
 /// What friends see this player do in this game.
@@ -114,6 +133,8 @@ struct Shared {
     session: Session,
     keys: Keyring,
     seen: Mutex<Snapshot>,
+    /// Held from the reading of the Launcher's account to its note in `seen`, so that an older reading is never the last.
+    looking: Mutex<()>,
     revision: AtomicU64,
     wanted: Mutex<Wanted>,
     notices: Mutex<Vec<String>>,
@@ -137,6 +158,26 @@ impl Shared {
         while !self.stopping() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(100).min(end.saturating_duration_since(Instant::now())));
         }
+    }
+    /// Notes which account the Launcher has chosen. What was known of another player goes. The account is what it was
+    /// while the file has none or cannot be read: [`Shared::trouble`] says that.
+    fn look(&self) -> Option<String> {
+        let _one = lock(&self.looking);
+        let was = lock(&self.seen).account.clone();
+        let Some(now) = self.session.account() else { return was };
+        if was.as_ref() != Some(&now) {
+            self.update(|n| {
+                if was.is_some_and(|w| !w.eq_ignore_ascii_case(&now)) {
+                    n.name = None;
+                    n.friends.clear();
+                    n.requests.clear();
+                    n.invites.clear();
+                    n.stats = None;
+                }
+                n.account = Some(now.clone());
+            });
+        }
+        Some(now)
     }
     fn trouble(&self, t: &Trouble) {
         let status = match t {
@@ -172,9 +213,24 @@ pub struct Service {
 pub struct Papers(Arc<Shared>);
 
 impl Papers {
-    /// The gamertag this device is signed in with.
-    pub fn name(&self) -> Result<String, String> {
-        self.0.session.signed().map(|s| s.name).map_err(|t| words(&t))
+    /// Who this device is signed in as.
+    pub fn who(&self) -> Result<Who, String> {
+        let signed = || self.0.session.signed().map(|s| s.name).map_err(|t| words(&t));
+        let mut name = signed()?;
+        loop {
+            let account = self.0.look().unwrap_or_else(|| name.clone());
+            // The same before and after: the account read between is this player's.
+            let again = signed()?;
+            if again == name {
+                return Ok(Who { name, account });
+            }
+            name = again;
+        }
+    }
+    /// The account the Launcher has chosen since `who` was read, when it is another one.
+    pub fn other_than(&self, who: &Who) -> Option<String> {
+        self.0.look();
+        who.other(&lock(&self.0.seen)).map(Into::into)
     }
     /// A token for the lobby with this room part. Waits for the network.
     pub fn token(&self, room_part: &str) -> Result<String, String> {
@@ -223,6 +279,7 @@ impl Service {
             session,
             keys: Keyring::new(&cfg.identity),
             seen: Mutex::default(),
+            looking: Mutex::default(),
             revision: AtomicU64::new(1),
             wanted: Mutex::default(),
             notices: Mutex::default(),
@@ -311,11 +368,10 @@ impl Service {
         self.shared.update(|s| s.stats = None);
         self.send(Job::Stats);
     }
-    /// Tells the records server, now or when it can be reached. Nothing is recorded of a player who is not signed in.
-    pub fn record(&self, what: impl FnOnce(&str) -> What) {
-        let who = lock(&self.shared.seen).name.clone();
-        if let (Some(t), Some(who)) = (&self.records, who) {
-            let _ = t.send((who, Event::new(what)));
+    /// Tells the records server what `who` did, now or when it can be reached and they are the one signed in.
+    pub fn record(&self, who: &str, what: impl FnOnce(&str) -> What) {
+        if let Some(t) = &self.records {
+            let _ = t.send((who.into(), Event::new(what)));
         }
     }
     pub fn invite(&self, to: &str, code: &str) {
@@ -350,7 +406,9 @@ impl Drop for Service {
 fn friends_loop(s: &Shared) {
     let mut cursor: Option<u64> = None;
     while !s.stopping() {
+        // In this order: signing in may write a new gamertag to the file.
         let me = s.session.signed().map(|me| me.name);
+        let account = s.look();
         let path = cursor.map_or_else(|| "/friends".to_string(), |c| format!("/friends?since={c}"));
         match s.session.call(Method::Get, &path, None, LONG_POLL) {
             // Somebody else signed in meanwhile: these are not their friends.
@@ -359,6 +417,10 @@ fn friends_loop(s: &Shared) {
                 cursor = answer["cursor"].as_u64();
                 let (friends, requests) = read_friends(&answer);
                 s.update(|n| {
+                    if n.account != account {
+                        cursor = None;
+                        return;
+                    }
                     n.status = Status::Online;
                     n.name = me.ok();
                     n.friends = friends;
@@ -429,6 +491,7 @@ impl Work<'_> {
                 break;
             }
             self.listing();
+            self.shared.look();
             if self.shared.keys.take_missed() || self.keys_at.is_none_or(|t| Instant::now() >= t) {
                 self.keys();
             }
@@ -532,15 +595,22 @@ impl Work<'_> {
 
     fn activity(&mut self) {
         let want = lock(&self.shared.wanted).playing.clone();
+        let account = self.shared.look();
         let me = match self.shared.session.signed() {
             Ok(me) => me,
             // Signed out in the Launcher: it shows now, not when the friends' long answer comes.
             Err(t @ Trouble::SignedOut) => return self.shared.trouble(&t),
+            // Another account than before, and it cannot sign in.
+            Err(t) if lock(&self.shared.seen).name.is_none() => return self.shared.trouble(&t),
             Err(_) => return,
         };
         if lock(&self.shared.seen).name.as_deref() != Some(me.name.as_str()) {
             // Somebody else signed in there, or this player has a new gamertag.
-            self.shared.update(|n| n.name = Some(me.name.clone()));
+            self.shared.update(|n| {
+                if n.account == account {
+                    n.name = Some(me.name.clone());
+                }
+            });
         }
         match &self.activity {
             Some((was, number, at)) if (*was == want && *number == me.number) || at.elapsed() < ACTIVITY_GAP => return,
@@ -694,5 +764,41 @@ mod tests {
         drop(s);
         assert_eq!((saw("POST /v2/overbright/withdraw"), saw("DELETE /identity/v1/presence")), (1, 1));
         assert_eq!(saw("POST /identity/v1/presence"), 1, "one sign-in");
+    }
+
+    /// Another account in the Launcher is seen at once, also one that cannot sign in: nothing is left of the one before.
+    #[test]
+    fn another_account_is_noticed_even_when_it_cannot_sign_in() {
+        let (url, _seen) = serve(Arc::new(|s| {
+            let bob = String::from_utf8_lossy(&s.body).contains("Bob");
+            match s.line.split('?').next().unwrap() {
+                "POST /identity/v1/presence" if bob => (401, json!({"error": {"code": "PIN_WRONG"}}), ""),
+                "POST /identity/v1/presence" => (200, json!({"token": "t", "name": "Ann"}), ""),
+                "GET /identity/v1/friends" => (200, json!({"friends": [{"name": "Eve"}], "incoming": []}), ""),
+                "GET /identity/v1/keys" => (200, Issuer::new("http://x", 1).keys(), ""),
+                _ => (200, json!({}), ""),
+            }
+        }));
+        let cfg = Config {
+            identity: url.clone(),
+            beholder: url.clone(),
+            version: "1".into(),
+            records: None,
+            records_file: None,
+        };
+        let s = Service::start_with(&cfg, Http::default(), ann(&url)).unwrap();
+        until("online", || s.snapshot().name.is_some());
+        let papers = s.papers();
+        let who = papers.who().unwrap();
+        assert_eq!((who.name.as_str(), who.other(&s.snapshot()), papers.other_than(&who)), ("Ann", None, None));
+        s.sign_in_as("Bob", "654321").unwrap();
+        until("Bob's account", || who.other(&s.snapshot()) == Some("Bob"));
+        until("the refusal", || matches!(s.snapshot().status, Status::Problem(_)));
+        let n = s.snapshot();
+        assert!(n.name.is_none() && n.friends.is_empty(), "{n:?}");
+        assert_eq!(papers.other_than(&who).as_deref(), Some("Bob"));
+        assert!(papers.who().is_err());
+        s.sign_in_as("Ann", "123456").unwrap();
+        until("Ann again", || who.other(&s.snapshot()).is_none());
     }
 }

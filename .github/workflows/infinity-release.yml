@@ -104,5 +104,8 @@ jobs:
             cat SHA256SUMS
             echo '```'
           } > notes.md
-          gh release create "$TAG" --draft --verify-tag --title "Overbright ${TAG#v}" --notes-file notes.md \
+          # A tag with a hyphen (v1.2.3-rc1) is one to try: a pre-release, which no launcher takes for the newest version.
+          kind=()
+          if [[ $TAG == *-* ]]; then kind=(--prerelease); fi
+          gh release create "$TAG" --draft "${kind[@]}" --verify-tag --title "Overbright ${TAG#v}" --notes-file notes.md \
             overbright-*.zip overbright-*.tar.gz infinity.json SHA256SUMS

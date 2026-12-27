@@ -8,8 +8,8 @@
   "reads_copy": true,
   "tile_seed": "#7",
   "accent": "#b7e34c",
-  "repo": "InfinityMP/overbright",
-  "accepted_repos": ["InfinityMP/overbright"],
+  "repo": "anarqz/overbright",
+  "accepted_repos": ["anarqz/overbright", "InfinityMP/overbright"],
   "known_repos": ["j0braun/overbright"],
   "protocol": "recomplauncher",
   "front_end": { "program": ["overbright.exe", "overbright"] },
@@ -23,11 +23,11 @@
   "update_rebuilds": false,
   "packages": {
     "windows-x64": [
-      { "repo": "InfinityMP/overbright", "tag": "v0.17.0", "name": "overbright-0.17.0-windows-x86_64.zip", "size": 55061540, "sha256": "71009b6e92593756065da326e5b6f7a32cc77b3e38c2e901e5a77a8661f723aa",
+      { "repo": "anarqz/overbright", "tag": "v0.17.0", "name": "overbright-0.17.0-windows-x86_64.zip", "size": 55061540, "sha256": "71009b6e92593756065da326e5b6f7a32cc77b3e38c2e901e5a77a8661f723aa",
         "kind": "zip", "strip": "*/", "avx2": false }
     ],
     "linux-x64": [
-      { "repo": "InfinityMP/overbright", "tag": "v0.17.0", "name": "overbright-0.17.0-linux-x86_64.zip", "size": 64065871, "sha256": "21613658bc77f3053ea3cff53078066bb05ec7701715c80f8111ad0d30e02dfd",
+      { "repo": "anarqz/overbright", "tag": "v0.17.0", "name": "overbright-0.17.0-linux-x86_64.zip", "size": 64065871, "sha256": "21613658bc77f3053ea3cff53078066bb05ec7701715c80f8111ad0d30e02dfd",
         "kind": "zip", "strip": "*/", "avx2": false }
     ]
   }

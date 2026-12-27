@@ -18,14 +18,28 @@ use std::time::{Duration, Instant};
 struct Kept {
     listings: Vec<(String, Value)>,
     activity: Vec<(String, Value)>,
+    /// Who asked for a pass; and whether it takes a while.
+    passes: Vec<String>,
+    slow_passes: bool,
+    /// This player's sign-in is refused.
+    refused: Option<String>,
 }
 
 fn answer(url: &str, kept: &Mutex<Kept>, line: &str, who: &str, body: &Value) -> (u16, Value) {
     let issuer = Issuer::new(url, 9);
     let mut k = kept.lock().unwrap();
     match line.split('?').next().unwrap() {
+        "POST /identity/v1/presence" if k.refused.is_some() && body["name"].as_str() == k.refused.as_deref() => {
+            (401, json!({"error": {"code": "PIN_WRONG"}}))
+        }
         "POST /identity/v1/presence" => (200, json!({"token": body["name"], "name": body["name"]})),
         "POST /identity/v1/tokens" => {
+            k.passes.push(who.into());
+            let slow = k.slow_passes;
+            drop(k);
+            if slow {
+                std::thread::sleep(Duration::from_secs(2));
+            }
             let t = issuer.sign(who, body["aud"].as_str().unwrap(), ob_infinity::unix_now());
             (200, json!({"token": t, "name": who}))
         }
@@ -80,6 +94,13 @@ fn talk(c: std::net::TcpStream, url: &str, kept: &Mutex<Kept>) -> Option<()> {
         let text = if status == 204 { String::new() } else { json.to_string() };
         write!(c, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{text}", text.len()).ok()?;
     }
+}
+
+/// These tests' games host on the one usual port when it is free: two that look at the same moment both find it so.
+fn one_at_a_time() -> impl Sized {
+    static ONE: Mutex<()> = Mutex::new(());
+    let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    (online_e2e::SERIAL.lock().unwrap_or_else(|e| e.into_inner()), one)
 }
 
 fn made_up_infinity() -> (String, Arc<Mutex<Kept>>) {
@@ -235,7 +256,7 @@ fn players(g: &Game) -> usize {
 #[cfg_attr(not(ob_game), ignore = "needs NFSU2_ROOT (the player's own game files)")]
 fn a_public_lobby_from_the_menus_to_the_hand_over() {
     let _ = env_logger::builder().is_test(true).try_init();
-    let _one = online_e2e::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = one_at_a_time();
     let (url, kept) = made_up_infinity();
     let rv = ob_server::Rendezvous::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).start().unwrap();
     let mut ann = game_of("Ann", &url, rv.local_addr());
@@ -323,7 +344,7 @@ fn a_public_lobby_from_the_menus_to_the_hand_over() {
     pump(&mut [&mut ann, &mut bob], "Ann's stay over", |g| {
         players(g[1]) == 1 && g[0].infinity.as_ref().unwrap().lobby.is_none()
     });
-    assert!(shown(&ann).contains("signed in to Infinity as Cid"), "{}", shown(&ann));
+    assert!(shown(&ann).contains("is signed in as Cid now"), "{}", shown(&ann));
     ann.act(Action::Online, MenuKind::Main).unwrap();
     pump(&mut [&mut ann, &mut bob], "Cid online", |g| find(g[0], |r| *r == Row::Go(Page::Lobbies)).is_some());
     choose(&mut ann, |r| *r == Row::Go(Page::Lobbies));
@@ -348,7 +369,7 @@ fn a_public_lobby_from_the_menus_to_the_hand_over() {
 #[cfg_attr(not(ob_game), ignore = "needs NFSU2_ROOT (the player's own game files)")]
 fn the_launcher_starts_the_game_into_a_lobby() {
     use crate::infinity::join::Join;
-    let _one = online_e2e::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = one_at_a_time();
     let (url, kept) = made_up_infinity();
     let rv = ob_server::Rendezvous::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).start().unwrap();
     let mut ann = game_of("Ann", &url, rv.local_addr());
@@ -376,7 +397,7 @@ fn the_launcher_starts_the_game_into_a_lobby() {
 #[cfg_attr(not(ob_game), ignore = "needs NFSU2_ROOT (the player's own game files)")]
 fn the_launcher_starts_the_game_for_a_lobby_that_is_gone() {
     use crate::infinity::join::Join;
-    let _one = online_e2e::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = one_at_a_time();
     let (url, _kept) = made_up_infinity();
     let rv = ob_server::Rendezvous::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).start().unwrap();
     let mut cid = game_of("Cid", &url, rv.local_addr());
@@ -390,46 +411,152 @@ fn the_launcher_starts_the_game_for_a_lobby_that_is_gone() {
     let _ = std::fs::remove_dir_all(home_of("Cid"));
 }
 
-/// A race between two signed-in games, from the pick to both records and the one database.
-#[test]
-#[cfg_attr(not(ob_game), ignore = "needs NFSU2_ROOT (the player's own game files)")]
-fn a_race_in_a_lobby_is_recorded() {
-    let _one = online_e2e::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let db = std::env::temp_dir().join(format!("ob-infinity-{}.db", std::process::id()));
-    let (url, _kept) = made_up_infinity();
-    let (records, stop, closed) = records_server(&url, &db);
-    let rv = ob_server::Rendezvous::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).start().unwrap();
-    let mut ann = game_with("Ann", &url, rv.local_addr(), Some(&records));
-    let mut bob = game_with("Bob", &url, rv.local_addr(), Some(&records));
+/// Ann makes a public lobby from the main menu, and Bob goes to the list where it is.
+fn find_the_lobby(ann: &mut Game, bob: &mut Game) {
     let joinable = |r: &Row| matches!(r, Row::Join { public: true, .. });
-    let members = |g: &[&mut Game], n: usize| g.iter().all(|g| players(g) == n);
     ann.act(Action::Online, MenuKind::Main).unwrap();
     bob.act(Action::Online, MenuKind::Main).unwrap();
-    pump(&mut [&mut ann, &mut bob], "online", |g| {
-        g.iter().all(|g| find(g, |r| *r == Row::Create { public: true }).is_some())
-    });
-    choose(&mut ann, |r| *r == Row::Create { public: true });
-    pump(&mut [&mut ann, &mut bob], "the lobby", |g| players(g[0]) == 1);
+    pump(&mut [ann, bob], "online", |g| g.iter().all(|g| find(g, |r| *r == Row::Create { public: true }).is_some()));
+    choose(ann, |r| *r == Row::Create { public: true });
+    pump(&mut [ann, bob], "the lobby", |g| players(g[0]) == 1);
     loop {
-        choose(&mut bob, |r| *r == Row::Go(Page::Lobbies));
-        pump(&mut [&mut ann, &mut bob], "the list", |g| find(g[1], |r| *r == Row::Refresh).is_some());
-        if find(&bob, joinable).is_some() {
+        choose(bob, |r| *r == Row::Go(Page::Lobbies));
+        pump(&mut [ann, bob], "the list", |g| find(g[1], |r| *r == Row::Refresh).is_some());
+        if find(bob, joinable).is_some() {
             break;
         }
-        back(&mut bob);
+        back(bob);
     }
-    choose(&mut bob, joinable);
-    pump(&mut [&mut ann, &mut bob], "both in", |g| members(g, 2));
+}
+
+/// Both in one lobby, and in a sprint of it: its track.
+fn race_together(ann: &mut Game, bob: &mut Game) -> u16 {
+    use crate::online_race::Stage;
+    find_the_lobby(ann, bob);
+    choose(bob, |r| matches!(r, Row::Join { public: true, .. }));
+    pump(&mut [ann, bob], "both in", |g| g.iter().all(|g| players(g) == 2));
     // Both drive, Ann picks a sprint.
-    for g in [&mut ann, &mut bob] {
+    for g in [&mut *ann, &mut *bob] {
         g.quick.car = Some("350Z".into());
         g.race_flow.quick_free_run = true;
         g.explore(None).unwrap();
     }
     let track = ann.quick_track_select(screens::QrMode::Sprint, 0.0).unwrap().tracks[0].number;
     ann.online_play.net.as_ref().unwrap().pick_sprint(u32::from(track));
+    pump(&mut [ann, bob], "the race", |g| g.iter().all(|g| g.online_play.stage == Stage::Running));
+    track
+}
+
+/// What a player does is recorded for them, or not at all, when another account is chosen in the Launcher meanwhile.
+#[test]
+#[cfg_attr(not(ob_game), ignore = "needs NFSU2_ROOT (the player's own game files)")]
+fn a_race_is_recorded_for_who_drove_it() {
+    let _one = one_at_a_time();
+    let (url, _kept) = made_up_infinity();
+    // A records server that takes nothing: what waits for it says whose it is.
+    let away = "http://127.0.0.1:9";
+    let rv = ob_server::Rendezvous::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).start().unwrap();
+    let mut ann = game_with("Ann", &url, rv.local_addr(), Some(away));
+    let mut bob = game_with("Bob", &url, rv.local_addr(), Some(away));
+    race_together(&mut ann, &mut bob);
+    let sign_in = |g: &Game, name: &str| {
+        g.infinity.as_ref().unwrap().service.as_ref().unwrap().sign_in_as(name, "123456").unwrap();
+    };
+    let seen = |g: &Game| g.infinity.as_ref().unwrap().seen.name.clone();
+    let waits = || -> Vec<(String, String)> {
+        let read = std::fs::read(home_of("Ann").join("records.json")).unwrap_or_default();
+        let all: Vec<Value> = serde_json::from_slice(&read).unwrap_or_default();
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        let what = |e: &Value| if e["kind"] == "race" { text(&e["own"]["ended"]) } else { text(&e["kind"]) };
+        all.iter().map(|k| (text(&k["who"]), what(&k["event"]))).collect()
+    };
+    let list = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+
+    // In a lobby's race: Ann left it, Cid was never there.
+    sign_in(&ann, "Cid");
+    pump(&mut [&mut ann, &mut bob], "Ann's stay over", |g| players(g[1]) == 1 && g[0].online_play.net.is_none());
+    pump(&mut [&mut ann, &mut bob], "Ann's race and stay", |_| waits().len() == 2);
+    assert_eq!(waits(), list(&[("Ann", "left"), ("Ann", "visit")]));
+    assert!(matches!(ann.mode, Mode::Explore) && ann.online_play.stage == crate::online_race::Stage::None);
+    assert!(ann.online_play.notice_text().unwrap().contains("is signed in as Cid now"));
+
+    // Alone: Cid began it, whoever is signed in at the end.
+    pump(&mut [&mut ann], "Cid", |g| seen(g[0]).as_deref() == Some("Cid"));
+    let event = ann.game_data.career.events.iter().position(|e| e.race_mode() == RaceMode::FreeRoam).unwrap();
+    ann.start_race(event, true, false).unwrap();
+    sign_in(&ann, "Dan");
+    pump(&mut [&mut ann], "Dan", |g| seen(g[0]).as_deref() == Some("Dan"));
+    let end = ob_world::race::RaceOutcome { time: 90.0, order: vec![0], places: vec![1], board: None };
+    ann.infinity_race(Some(&end));
+    pump(&mut [&mut ann], "Cid's race", |_| waits().len() == 3);
+    assert_eq!(waits()[2], ("Cid".to_string(), "finished".to_string()));
+    // The next one is Dan's.
+    ann.start_race(event, true, false).unwrap();
+    ann.infinity_race(Some(&end));
+    pump(&mut [&mut ann], "Dan's race", |_| waits().len() == 4);
+    assert_eq!(waits()[3], ("Dan".to_string(), "finished".to_string()));
+    ann.infinity_end();
+    bob.infinity_end();
+    for name in ["Ann", "Bob"] {
+        let _ = std::fs::remove_dir_all(home_of(name));
+    }
+}
+
+/// Another account chosen in the Launcher ends the wait for a lobby as well as the stay in one, also when it cannot sign
+/// in, and the player is told why.
+#[test]
+#[cfg_attr(not(ob_game), ignore = "needs NFSU2_ROOT (the player's own game files)")]
+fn another_account_is_noticed_while_joining_and_when_it_is_refused() {
+    let _one = one_at_a_time();
+    let (url, kept) = made_up_infinity();
+    let rv = ob_server::Rendezvous::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).start().unwrap();
+    let mut ann = game_of("Ann", &url, rv.local_addr());
+    let mut bob = game_of("Bob", &url, rv.local_addr());
+    let sign_in = |g: &Game, name: &str| {
+        g.infinity.as_ref().unwrap().service.as_ref().unwrap().sign_in_as(name, "123456").unwrap();
+    };
+    let out = |g: &Game| g.online_play.net.is_none() && g.infinity.as_ref().unwrap().lobby.is_none();
+    find_the_lobby(&mut ann, &mut bob);
+
+    // Bob's pass is long in coming, and meanwhile it is Cid.
+    kept.lock().unwrap().slow_passes = true;
+    choose(&mut bob, |r| matches!(r, Row::Join { public: true, .. }));
+    pump(&mut [&mut ann, &mut bob], "the pass asked for", |_| kept.lock().unwrap().passes.iter().any(|p| p == "Bob"));
+    assert!(shown(&bob).starts_with("dialog: Joining"), "{}", shown(&bob));
+    sign_in(&bob, "Cid");
+    pump(&mut [&mut ann, &mut bob], "Bob told", |g| shown(g[1]).contains("is signed in as Cid now"));
+    assert!(out(&bob) && players(&ann) == 1, "{}", shown(&bob));
+    kept.lock().unwrap().slow_passes = false;
+
+    // Ann hosts, and Dee is refused: the lobby does not go on as Ann's.
+    kept.lock().unwrap().refused = Some("Dee".into());
+    sign_in(&ann, "Dee");
+    pump(&mut [&mut ann], "Ann told", |g| shown(g[0]).contains("is signed in as Dee now"));
+    assert!(out(&ann), "{}", shown(&ann));
+    pump(&mut [&mut ann], "off the list", |_| kept.lock().unwrap().listings.is_empty());
+    let seen = |g: &Game| g.infinity.as_ref().unwrap().seen.clone();
+    pump(&mut [&mut ann], "the refusal", |g| matches!(seen(g[0]).status, Status::Problem(_)));
+    assert_eq!(seen(&ann).name, None);
+    ann.infinity_end();
+    bob.infinity_end();
+    for name in ["Ann", "Bob"] {
+        let _ = std::fs::remove_dir_all(home_of(name));
+    }
+}
+
+/// A race between two signed-in games, from the pick to both records and the one database.
+#[test]
+#[cfg_attr(not(ob_game), ignore = "needs NFSU2_ROOT (the player's own game files)")]
+fn a_race_in_a_lobby_is_recorded() {
+    let _one = one_at_a_time();
+    let db = std::env::temp_dir().join(format!("ob-infinity-{}.db", std::process::id()));
+    let (url, _kept) = made_up_infinity();
+    let (records, stop, closed) = records_server(&url, &db);
+    let rv = ob_server::Rendezvous::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).start().unwrap();
+    let mut ann = game_with("Ann", &url, rv.local_addr(), Some(&records));
+    let mut bob = game_with("Bob", &url, rv.local_addr(), Some(&records));
     use crate::online_race::Stage;
-    pump(&mut [&mut ann, &mut bob], "the race", |g| g.iter().all(|g| g.online_play.stage == Stage::Running));
+    let track = race_together(&mut ann, &mut bob);
     let setup = ann.online_play.setup.unwrap();
     let least = ann.online_track_table().min_race_ms(&setup).unwrap().max(2_000) + 500;
     let go = ann.online_play.go_at_us.unwrap();
@@ -503,7 +630,7 @@ fn a_lobby_is_a_game_room_with_chat_and_races() {
     use ob_core::input::Key;
     use ob_net_proto::{Access, LobbyState};
     let _ = env_logger::builder().is_test(true).try_init();
-    let _one = online_e2e::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = one_at_a_time();
     let db = std::env::temp_dir().join(format!("ob-infinity-room-{}.db", std::process::id()));
     let (url, kept) = made_up_infinity();
     let (records, stop, closed) = records_server(&url, &db);
@@ -635,6 +762,23 @@ fn a_lobby_is_a_game_room_with_chat_and_races() {
     bob.mode = next.remove(0);
     assert!(in_room(&bob), "{}", shown(&bob));
 
+    // Another account in Bob's Launcher during a race from the room: Infinity's menu, with the reason; and in again.
+    start(&mut ann, &mut bob);
+    bob.infinity.as_ref().unwrap().service.as_ref().unwrap().sign_in_as("Cid", "123456").unwrap();
+    pump(&mut [&mut ann, &mut bob], "Bob told", |g| shown(g[1]).contains("is signed in as Cid now"));
+    assert!(bob.online_play.net.is_none() && bob.online_play.stage == Stage::None && !bob.online_play.from_lobby);
+    let Mode::Menu(Menu::Dialog(_, next)) = &mut bob.mode else { panic!("{}", shown(&bob)) };
+    bob.mode = next.remove(0);
+    ann.online_play.net.as_ref().unwrap().client().send(ob_net_proto::ClientMsg::AbortRace);
+    pump(&mut [&mut ann, &mut bob], "cancelled for Ann", |g| shown(g[0]).contains("cancelled"));
+    let Mode::Menu(Menu::Dialog(_, next)) = &mut ann.mode else { panic!("{}", shown(&ann)) };
+    ann.mode = next.remove(0);
+    pump(&mut [&mut ann, &mut bob], "Cid online", |g| find(g[1], |r| *r == Row::Go(Page::Lobbies)).is_some());
+    choose(&mut bob, |r| *r == Row::Go(Page::Lobbies));
+    pump(&mut [&mut ann, &mut bob], "the list for Cid", |g| find(g[1], joinable).is_some());
+    choose(&mut bob, joinable);
+    pump(&mut [&mut ann, &mut bob], "Cid in", |g| in_room(g[1]) && players(g[0]) == 2);
+
     // Kicked: out, in the original's words, and back at Infinity's menu.
     let id = bob.online_play.net.as_ref().unwrap().me.unwrap();
     ann.online_play.net.as_ref().unwrap().kick(id);
@@ -671,7 +815,7 @@ fn a_lobby_is_a_game_room_with_chat_and_races() {
 #[test]
 #[cfg_attr(not(ob_game), ignore = "needs NFSU2_ROOT (the player's own game files)")]
 fn a_lobby_that_cannot_be_joined_says_why() {
-    let _one = online_e2e::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = one_at_a_time();
     let (url, _kept) = made_up_infinity();
     let rv = ob_server::Rendezvous::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).start().unwrap();
     let mut ann = game_of("Ann", &url, rv.local_addr());
@@ -700,7 +844,7 @@ fn a_lobby_that_cannot_be_joined_says_why() {
 fn a_lobby_on_the_services_themselves() {
     use ob_infinity::http::{Http, Method, is_local};
     let _ = env_logger::builder().is_test(true).try_init();
-    let _one = online_e2e::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = one_at_a_time();
     let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
     let [identity, beholder, records] = ["OB_LIVE_IDENTITY", "OB_LIVE_BEHOLDER", "OB_LIVE_RECORDS"].map(var);
     assert!([&identity, &beholder, &records].iter().all(|u| is_local(u)), "local services only");

@@ -93,7 +93,7 @@ fn the_services_themselves() {
     assert!(keys.check(&token, &ob_infinity::token::audience("AAAA"), now).is_err());
 
     // A race is recorded, and the record comes back.
-    bob.record(|id| {
+    bob.record("Bob", |id| {
         What::Race(Race {
             key: id.into(),
             source: Source::Quick,

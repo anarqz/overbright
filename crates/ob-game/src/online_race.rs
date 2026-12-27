@@ -567,7 +567,7 @@ impl Game {
     /// runs is over and the player is back in free roam where the race was picked, as after a cancelled race; one the
     /// player already finished or dropped out of waits for no results any more. Nothing is applied (#790). A lobby race
     /// keeps what the lobby does.
-    fn online_race_gone(&mut self) {
+    pub(crate) fn online_race_gone(&mut self) {
         self.online_play.takeover = None;
         if self.online_play.from_lobby {
             return;
